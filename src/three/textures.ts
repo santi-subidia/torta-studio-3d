@@ -1,0 +1,782 @@
+import * as THREE from 'three';
+import type { FillingOption, SpongeOption } from '../config/cakeConfig';
+
+function makeCanvas(w: number, h: number): [HTMLCanvasElement, CanvasRenderingContext2D] {
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d')!;
+  return [canvas, ctx];
+}
+
+function mulberry32(seed: number) {
+  let a = seed;
+  return () => {
+    let t = (a += 0x6d2b79f5);
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// Caché global de imágenes fotográficas cargadas desde /textures/
+const loadedImageCache = new Map<string, HTMLImageElement>();
+const imageLoadPromises = new Map<string, Promise<HTMLImageElement | null>>();
+
+export const PHOTO_TEXTURE_URLS = {
+  sponge_vainilla: '/textures/sponge-vainilla.jpg',
+  sponge_chocolate: '/textures/sponge-chocolate.jpg',
+  sponge_marmolado: '/textures/sponge-marmolado.jpg',
+  sponge_red_velvet: '/textures/sponge-redvelvet.jpg',
+  filling_dulce_de_leche: '/textures/filling-dulce-de-leche.jpg',
+  filling_chantilly: '/textures/filling-chantilly.jpg',
+  filling_ganache: '/textures/filling-ganache.jpg',
+} as const;
+
+export function preloadAllPhotoTextures(): Promise<void> {
+  const urls = Object.values(PHOTO_TEXTURE_URLS);
+  return Promise.all(
+    urls.map((url) => {
+      if (loadedImageCache.has(url)) return Promise.resolve(loadedImageCache.get(url)!);
+      const existing = imageLoadPromises.get(url);
+      if (existing) return existing;
+
+      const p = new Promise<HTMLImageElement | null>((resolve) => {
+        const img = new Image();
+        img.crossOrigin = 'anonymous';
+        img.onload = () => {
+          loadedImageCache.set(url, img);
+          resolve(img);
+        };
+        img.onerror = () => resolve(null);
+        img.src = url;
+      });
+      imageLoadPromises.set(url, p);
+      return p;
+    })
+  ).then(() => undefined);
+}
+
+/**
+ * Dibuja la foto recortando un 8% del borde para eliminar cualquier viñeta o esquina
+ * y lograr un relleno fotográfico 100% limpio borde a borde.
+ */
+function drawCroppedPhoto(
+  ctx: CanvasRenderingContext2D,
+  img: HTMLImageElement,
+  destW: number,
+  destH: number,
+  cropFrac = 0.08
+) {
+  const sw = img.naturalWidth || img.width;
+  const sh = img.naturalHeight || img.height;
+  const mx = sw * cropFrac;
+  const my = sh * cropFrac;
+  ctx.drawImage(img, mx, my, sw - mx * 2, sh - my * 2, 0, 0, destW, destH);
+}
+
+/**
+ * Deriva un mapa de relieve (bumpMap en escala de grises con alto contraste)
+ * directamente desde un canvas fotográfico para que poros, ondas y espátula reaccionen a la luz.
+ */
+function deriveBumpTextureFromCanvas(
+  sourceCanvas: HTMLCanvasElement,
+  contrast = 1.6,
+  repeatX = 1,
+  repeatY = 1
+): THREE.CanvasTexture {
+  const w = sourceCanvas.width;
+  const h = sourceCanvas.height;
+  const [bCanvas, bCtx] = makeCanvas(w, h);
+  bCtx.drawImage(sourceCanvas, 0, 0);
+  const imgData = bCtx.getImageData(0, 0, w, h);
+  const d = imgData.data;
+
+  for (let i = 0; i < d.length; i += 4) {
+    const lum = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+    const boosted = Math.max(0, Math.min(255, (lum - 128) * contrast + 128));
+    d[i] = boosted;
+    d[i + 1] = boosted;
+    d[i + 2] = boosted;
+    d[i + 3] = 255;
+  }
+  bCtx.putImageData(imgData, 0, 0);
+
+  const bump = new THREE.CanvasTexture(bCanvas);
+  bump.wrapS = THREE.MirroredRepeatWrapping;
+  bump.wrapT = THREE.MirroredRepeatWrapping;
+  bump.repeat.set(repeatX, repeatY);
+  return bump;
+}
+
+export interface SpongeTextureBundle {
+  crumbMap: THREE.CanvasTexture;
+  crumbBump: THREE.CanvasTexture;
+  crustMap: THREE.CanvasTexture;
+}
+
+/**
+ * Crea texturas PBR realistas de bizcochuelo (miga fotográfica + relieve de poros + corteza horneada)
+ */
+export function createSpongeTextureBundle(sponge: SpongeOption): SpongeTextureBundle {
+  const urlKey = `sponge_${sponge.id}` as keyof typeof PHOTO_TEXTURE_URLS;
+  const photo = loadedImageCache.get(PHOTO_TEXTURE_URLS[urlKey]);
+
+  // 1. Miga fotográfica (o fallback procedural enriquecido si aún no cargó)
+  const [canvas, ctx] = makeCanvas(512, 512);
+  const rand = mulberry32(sponge.id.length * 1337 + 42);
+
+  if (photo) {
+    drawCroppedPhoto(ctx, photo, 512, 512, 0.08);
+    // Sutil tostado de borde horneado arriba y abajo del piso cortado
+    const edgeGrad = ctx.createLinearGradient(0, 0, 0, 512);
+    edgeGrad.addColorStop(0, 'rgba(115, 62, 18, 0.22)');
+    edgeGrad.addColorStop(0.1, 'rgba(0, 0, 0, 0)');
+    edgeGrad.addColorStop(0.9, 'rgba(0, 0, 0, 0)');
+    edgeGrad.addColorStop(1, 'rgba(115, 62, 18, 0.24)');
+    ctx.fillStyle = edgeGrad;
+    ctx.fillRect(0, 0, 512, 512);
+  } else {
+    ctx.fillStyle = sponge.color;
+    ctx.fillRect(0, 0, 512, 512);
+    if (sponge.secondaryColor) {
+      ctx.save();
+      ctx.strokeStyle = sponge.secondaryColor;
+      ctx.lineCap = 'round';
+      for (let i = 0; i < 16; i++) {
+        ctx.lineWidth = 18 + rand() * 26;
+        ctx.beginPath();
+        const sx = rand() * 512;
+        const sy = rand() * 512;
+        ctx.moveTo(sx, sy);
+        ctx.bezierCurveTo(sx + 90, sy - 60, sx - 80, sy + 90, sx + 120, sy + 50);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+    for (let i = 0; i < 2800; i++) {
+      const x = rand() * 512;
+      const y = rand() * 512;
+      const r = 0.7 + rand() * 2.8;
+      ctx.fillStyle = rand() > 0.3 ? 'rgba(38, 18, 6, 0.22)' : 'rgba(255, 245, 225, 0.14)';
+      ctx.beginPath();
+      ctx.arc(x, y, r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  const crumbMap = new THREE.CanvasTexture(canvas);
+  crumbMap.colorSpace = THREE.SRGBColorSpace;
+  crumbMap.wrapS = THREE.MirroredRepeatWrapping;
+  crumbMap.wrapT = THREE.MirroredRepeatWrapping;
+  crumbMap.repeat.set(5.5, 0.55);
+
+  const crumbBump = deriveBumpTextureFromCanvas(canvas, 2.2, 5.5, 0.55);
+
+  // 2. Cara superior/inferior del bizcochuelo (miga cortada húmeda con borde dorado horneado)
+  const [crustCanvas, cCtx] = makeCanvas(512, 512);
+  cCtx.drawImage(canvas, 0, 0);
+  const radialCrust = cCtx.createRadialGradient(256, 256, 175, 256, 256, 256);
+  radialCrust.addColorStop(0, 'rgba(0, 0, 0, 0)');
+  radialCrust.addColorStop(0.75, 'rgba(138, 76, 24, 0.18)');
+  radialCrust.addColorStop(1, 'rgba(98, 48, 12, 0.52)');
+  cCtx.fillStyle = radialCrust;
+  cCtx.fillRect(0, 0, 512, 512);
+
+  const crustMap = new THREE.CanvasTexture(crustCanvas);
+  crustMap.colorSpace = THREE.SRGBColorSpace;
+
+  return { crumbMap, crumbBump, crustMap };
+}
+
+export interface FillingTextureBundle {
+  map: THREE.CanvasTexture;
+  bumpMap: THREE.CanvasTexture;
+  clearcoat: number;
+  clearcoatRoughness: number;
+  roughness: number;
+  sheen: number;
+  sheenColor: string;
+}
+
+/**
+ * Crea texturas PBR y propiedades físicas realistas para cada relleno
+ */
+export function createFillingTextureBundle(filling: FillingOption): FillingTextureBundle {
+  const [canvas, ctx] = makeCanvas(512, 512);
+  const rand = mulberry32(filling.id.length * 911 + 19);
+
+  const ddlPhoto = loadedImageCache.get(PHOTO_TEXTURE_URLS.filling_dulce_de_leche);
+  const chantillyPhoto = loadedImageCache.get(PHOTO_TEXTURE_URLS.filling_chantilly);
+  const ganachePhoto = loadedImageCache.get(PHOTO_TEXTURE_URLS.filling_ganache);
+
+  let clearcoat = 0.25;
+  let clearcoatRoughness = 0.35;
+  let roughness = filling.roughness;
+  let sheen = 0.15;
+  let sheenColor = '#FFF8EE';
+
+  if (filling.id === 'dulce_de_leche') {
+    if (ddlPhoto) {
+      drawCroppedPhoto(ctx, ddlPhoto, 512, 512, 0.09);
+    } else {
+      ctx.fillStyle = '#9E541E';
+      ctx.fillRect(0, 0, 512, 512);
+    }
+    clearcoat = 0.65;
+    clearcoatRoughness = 0.24;
+    roughness = 0.3;
+    sheen = 0.1;
+  } else if (filling.id === 'ganache_chocolate') {
+    if (ganachePhoto) {
+      drawCroppedPhoto(ctx, ganachePhoto, 512, 512, 0.08);
+    } else {
+      ctx.fillStyle = '#2F150C';
+      ctx.fillRect(0, 0, 512, 512);
+    }
+    clearcoat = 0.88;
+    clearcoatRoughness = 0.18;
+    roughness = 0.24;
+  } else if (filling.id === 'crema_bariloche') {
+    if (ddlPhoto && ganachePhoto) {
+      drawCroppedPhoto(ctx, ddlPhoto, 512, 512, 0.09);
+      ctx.globalAlpha = 0.56;
+      drawCroppedPhoto(ctx, ganachePhoto, 512, 512, 0.08);
+      ctx.globalAlpha = 1;
+    } else {
+      ctx.fillStyle = '#5B2D18';
+      ctx.fillRect(0, 0, 512, 512);
+    }
+    clearcoat = 0.58;
+    clearcoatRoughness = 0.26;
+    roughness = 0.34;
+  } else if (filling.id === 'crema_frutillas') {
+    if (chantillyPhoto) {
+      drawCroppedPhoto(ctx, chantillyPhoto, 512, 512, 0.08);
+    } else {
+      ctx.fillStyle = '#FFF9F2';
+      ctx.fillRect(0, 0, 512, 512);
+    }
+    // Remolinos muy delicados de jugo rosado natural en la crema chantilly (las frutillas reales van en 3D!)
+    ctx.save();
+    for (let i = 0; i < 14; i++) {
+      const y = rand() * 512;
+      ctx.strokeStyle = 'rgba(224, 72, 92, 0.14)';
+      ctx.lineWidth = 12 + rand() * 20;
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.bezierCurveTo(170, y + (rand() - 0.5) * 65, 340, y + (rand() - 0.5) * 65, 512, y);
+      ctx.stroke();
+    }
+    ctx.restore();
+    clearcoat = 0.14;
+    clearcoatRoughness = 0.42;
+    roughness = 0.52;
+    sheen = 0.78;
+    sheenColor = '#FFFFFF';
+  } else if (filling.id === 'crema_oreo') {
+    if (chantillyPhoto) {
+      drawCroppedPhoto(ctx, chantillyPhoto, 512, 512, 0.08);
+    } else {
+      ctx.fillStyle = '#F4EFE8';
+      ctx.fillRect(0, 0, 512, 512);
+    }
+    // Polvillo realista de galletita Oreo molida mezclado en la crema (los trozos grandes van en 3D!)
+    ctx.fillStyle = 'rgba(30, 24, 22, 0.2)';
+    for (let i = 0; i < 1400; i++) {
+      const s = 1 + rand() * 3.2;
+      ctx.fillRect(rand() * 512, rand() * 512, s, s * (0.7 + rand() * 0.5));
+    }
+    for (let i = 0; i < 95; i++) {
+      const x = rand() * 512;
+      const y = rand() * 512;
+      const s = 3.5 + rand() * 6.5;
+      ctx.save();
+      ctx.translate(x, y);
+      ctx.rotate(rand() * Math.PI);
+      ctx.fillStyle = rand() > 0.35 ? '#201917' : '#3B302C';
+      ctx.fillRect(-s / 2, -s / 2, s, s * 0.7);
+      ctx.restore();
+    }
+    clearcoat = 0.08;
+    roughness = 0.58;
+    sheen = 0.6;
+    sheenColor = '#FAF7F2';
+  } else {
+    // Mousse de Maracuyá aireada
+    if (chantillyPhoto) {
+      drawCroppedPhoto(ctx, chantillyPhoto, 512, 512, 0.08);
+      ctx.globalCompositeOperation = 'multiply';
+      ctx.fillStyle = '#F7BE43';
+      ctx.fillRect(0, 0, 512, 512);
+      ctx.globalCompositeOperation = 'source-over';
+    } else {
+      ctx.fillStyle = '#F3B83F';
+      ctx.fillRect(0, 0, 512, 512);
+    }
+    // Semillitas finas de maracuyá
+    for (let i = 0; i < 42; i++) {
+      const x = rand() * 512;
+      const y = rand() * 512;
+      ctx.save();
+      ctx.translate(x, y);
+      ctx.rotate(rand() * Math.PI);
+      ctx.fillStyle = '#3B2314';
+      ctx.beginPath();
+      ctx.ellipse(0, 0, 3.2, 1.9, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+    clearcoat = 0.32;
+    clearcoatRoughness = 0.3;
+    roughness = 0.4;
+    sheen = 0.45;
+    sheenColor = '#FFE4A3';
+  }
+
+  const map = new THREE.CanvasTexture(canvas);
+  map.colorSpace = THREE.SRGBColorSpace;
+  map.wrapS = THREE.MirroredRepeatWrapping;
+  map.wrapT = THREE.MirroredRepeatWrapping;
+  map.repeat.set(3, 1);
+
+  const bumpMap = deriveBumpTextureFromCanvas(canvas, 1.5, 3, 1);
+
+  return {
+    map,
+    bumpMap,
+    clearcoat,
+    clearcoatRoughness,
+    roughness,
+    sheen,
+    sheenColor,
+  };
+}
+
+/**
+ * Ganache de chocolate con líneas horizontales tipo peine pastelero (Foto 1)
+ */
+export function createGanacheSideTexture(): { map: THREE.CanvasTexture; bumpMap: THREE.CanvasTexture } {
+  const [canvas, ctx] = makeCanvas(512, 256);
+  const [bumpCanvas, bCtx] = makeCanvas(512, 256);
+
+  const ganachePhoto = loadedImageCache.get(PHOTO_TEXTURE_URLS.filling_ganache);
+  if (ganachePhoto) {
+    ctx.drawImage(ganachePhoto, 0, 0, 512, 256);
+  } else {
+    ctx.fillStyle = '#3C1D11';
+    ctx.fillRect(0, 0, 512, 256);
+  }
+
+  bCtx.fillStyle = '#808080';
+  bCtx.fillRect(0, 0, 512, 256);
+
+  const ridges = 7;
+  const step = 256 / ridges;
+  for (let i = 0; i < ridges; i++) {
+    const y0 = i * step;
+    const grad = ctx.createLinearGradient(0, y0, 0, y0 + step);
+    grad.addColorStop(0, 'rgba(32, 12, 6, 0.72)');
+    grad.addColorStop(0.35, 'rgba(90, 46, 26, 0.42)');
+    grad.addColorStop(0.58, 'rgba(110, 58, 34, 0.35)');
+    grad.addColorStop(1, 'rgba(35, 14, 7, 0.72)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, y0, 512, step);
+
+    const bGrad = bCtx.createLinearGradient(0, y0, 0, y0 + step);
+    bGrad.addColorStop(0, '#1C1C1C');
+    bGrad.addColorStop(0.45, '#F0F0F0');
+    bGrad.addColorStop(1, '#1C1C1C');
+    bCtx.fillStyle = bGrad;
+    bCtx.fillRect(0, y0, 512, step);
+  }
+
+  const map = new THREE.CanvasTexture(canvas);
+  map.colorSpace = THREE.SRGBColorSpace;
+  map.wrapS = THREE.RepeatWrapping;
+
+  const bumpMap = new THREE.CanvasTexture(bumpCanvas);
+  bumpMap.wrapS = THREE.RepeatWrapping;
+
+  return { map, bumpMap };
+}
+
+/**
+ * Buttercream blanco con pinceladas verticales de espátula lila/rosa en la base (Foto 3)
+ */
+export function createButterflySpatulaSideTexture(): {
+  map: THREE.CanvasTexture;
+  bumpMap: THREE.CanvasTexture;
+} {
+  const [canvas, ctx] = makeCanvas(1024, 512);
+  const [bumpCanvas, bCtx] = makeCanvas(1024, 512);
+  const rand = mulberry32(2026);
+
+  ctx.fillStyle = '#F7F5F8';
+  ctx.fillRect(0, 0, 1024, 512);
+
+  bCtx.fillStyle = '#808080';
+  bCtx.fillRect(0, 0, 1024, 512);
+
+  const palette = ['#C7A6DC', '#D8BBE8', '#E5C6DC', '#B891D1', '#DFC6E9'];
+  const strokes = 34;
+  for (let i = 0; i < strokes; i++) {
+    const x = (i / strokes) * 1024 + (rand() - 0.5) * 18;
+    const width = 26 + rand() * 34;
+    const height = 145 + rand() * 95;
+    const yTop = 512 - height;
+    const color = palette[Math.floor(rand() * palette.length)];
+
+    ctx.save();
+    ctx.fillStyle = color;
+    ctx.globalAlpha = 0.84;
+    ctx.beginPath();
+    ctx.moveTo(x - width / 2, 512);
+    ctx.quadraticCurveTo(x - width * 0.55, yTop + height * 0.35, x - width * 0.25, yTop + 14);
+    ctx.quadraticCurveTo(x, yTop - 6, x + width * 0.3, yTop + 18);
+    ctx.quadraticCurveTo(x + width * 0.55, yTop + height * 0.4, x + width / 2, 512);
+    ctx.closePath();
+    ctx.fill();
+
+    bCtx.fillStyle = '#D4D4D4';
+    bCtx.beginPath();
+    bCtx.moveTo(x - width / 2, 512);
+    bCtx.lineTo(x - width * 0.25, yTop + 14);
+    bCtx.lineTo(x + width * 0.3, yTop + 18);
+    bCtx.lineTo(x + width / 2, 512);
+    bCtx.closePath();
+    bCtx.fill();
+
+    ctx.strokeStyle = 'rgba(255,255,255,0.48)';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  const map = new THREE.CanvasTexture(canvas);
+  map.colorSpace = THREE.SRGBColorSpace;
+  map.wrapS = THREE.RepeatWrapping;
+
+  const bumpMap = new THREE.CanvasTexture(bumpCanvas);
+  bumpMap.wrapS = THREE.RepeatWrapping;
+
+  return { map, bumpMap };
+}
+
+/**
+ * Blonda blanca calada para la torta clásica de crema y frutas (Foto 2)
+ */
+export function createLaceDoilyTexture(): THREE.CanvasTexture {
+  const [canvas, ctx] = makeCanvas(512, 512);
+  ctx.clearRect(0, 0, 512, 512);
+
+  const cx = 256;
+  const cy = 256;
+  ctx.fillStyle = '#FFFFFF';
+  const scallops = 32;
+  ctx.beginPath();
+  for (let i = 0; i <= scallops * 8; i++) {
+    const angle = (i / (scallops * 8)) * Math.PI * 2;
+    const wave = Math.sin(angle * scallops) * 8;
+    const r = 236 + wave;
+    const x = cx + Math.cos(angle) * r;
+    const y = cy + Math.sin(angle) * r;
+    if (i === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  }
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.globalCompositeOperation = 'destination-out';
+  for (let i = 0; i < scallops; i++) {
+    const a = (i / scallops) * Math.PI * 2;
+    ctx.beginPath();
+    ctx.arc(cx + Math.cos(a) * 218, cy + Math.sin(a) * 218, 5, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.beginPath();
+    ctx.arc(
+      cx + Math.cos(a + Math.PI / scallops) * 204,
+      cy + Math.sin(a + Math.PI / scallops) * 204,
+      3.5,
+      0,
+      Math.PI * 2
+    );
+    ctx.fill();
+  }
+  ctx.globalCompositeOperation = 'source-over';
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+/**
+ * Ala de mariposa pastel con nervaduras doradas (Foto 3)
+ */
+export function createButterflyWingTexture(primaryHex: string, secondaryHex: string): THREE.CanvasTexture {
+  const [canvas, ctx] = makeCanvas(256, 256);
+  ctx.clearRect(0, 0, 256, 256);
+
+  ctx.beginPath();
+  ctx.moveTo(16, 128);
+  ctx.bezierCurveTo(30, 32, 165, 8, 224, 52);
+  ctx.bezierCurveTo(246, 78, 210, 124, 152, 134);
+  ctx.bezierCurveTo(205, 146, 212, 214, 156, 232);
+  ctx.bezierCurveTo(96, 246, 34, 198, 16, 142);
+  ctx.closePath();
+
+  const grad = ctx.createLinearGradient(16, 24, 220, 220);
+  grad.addColorStop(0, primaryHex);
+  grad.addColorStop(0.55, secondaryHex);
+  grad.addColorStop(1, '#F8D4E6');
+  ctx.fillStyle = grad;
+  ctx.fill();
+
+  ctx.strokeStyle = '#D9AD4B';
+  ctx.lineWidth = 6;
+  ctx.stroke();
+
+  ctx.strokeStyle = 'rgba(217, 173, 75, 0.85)';
+  ctx.lineWidth = 3;
+  const veins: [number, number, number, number][] = [
+    [22, 126, 196, 62],
+    [22, 128, 184, 98],
+    [22, 134, 164, 178],
+    [22, 138, 122, 214],
+  ];
+  for (const [x1, y1, x2, y2] of veins) {
+    ctx.beginPath();
+    ctx.moveTo(x1, y1);
+    ctx.quadraticCurveTo((x1 + x2) * 0.5, (y1 + y2) * 0.45, x2, y2);
+    ctx.stroke();
+  }
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+/**
+ * Genera una textura de lámina comestible centrada (recortada en círculo o rectángulo redondeado)
+ */
+export function createEdibleSheetTexture(
+  img: HTMLImageElement,
+  isRound: boolean,
+  borderColor: string
+): THREE.CanvasTexture {
+  const size = 1024;
+  const [canvas, ctx] = makeCanvas(size, size);
+
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fillRect(0, 0, size, size);
+
+  const pad = 28;
+  ctx.save();
+  ctx.beginPath();
+  if (isRound) {
+    ctx.arc(size / 2, size / 2, size / 2 - pad, 0, Math.PI * 2);
+  } else {
+    ctx.roundRect(pad, pad, size - pad * 2, size - pad * 2, 64);
+  }
+  ctx.clip();
+
+  const imgRatio = img.width / img.height;
+  let drawW = size;
+  let drawH = size;
+  let offsetX = 0;
+  let offsetY = 0;
+  if (imgRatio > 1) {
+    drawW = size * imgRatio;
+    offsetX = -(drawW - size) / 2;
+  } else {
+    drawH = size / imgRatio;
+    offsetY = -(drawH - size) / 2;
+  }
+  ctx.drawImage(img, offsetX, offsetY, drawW, drawH);
+  ctx.restore();
+
+  ctx.strokeStyle = borderColor;
+  ctx.lineWidth = 18;
+  ctx.beginPath();
+  if (isRound) {
+    ctx.arc(size / 2, size / 2, size / 2 - pad, 0, Math.PI * 2);
+  } else {
+    ctx.roundRect(pad, pad, size - pad * 2, size - pad * 2, 64);
+  }
+  ctx.stroke();
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+/**
+ * Genera la textura fotográfica de corte transversal (para la vista "Porción cortada"):
+ * muestra exactamente las capas de bizcochuelo fotográfico, rellenos cremosos y cobertura exterior.
+ */
+export function createCrossSectionTexture(
+  sponge: SpongeOption,
+  filling1: FillingOption,
+  filling2: FillingOption,
+  layers: 1 | 2,
+  frostingHex: string
+): { map: THREE.CanvasTexture; bumpMap: THREE.CanvasTexture } {
+  const w = 512;
+  const h = 512;
+  const [canvas, ctx] = makeCanvas(w, h);
+
+  const spongeBundle = createSpongeTextureBundle(sponge);
+  const f1Bundle = createFillingTextureBundle(filling1);
+  const f2Bundle = createFillingTextureBundle(filling2);
+
+  // Fondo base de cobertura (borde superior y borde exterior izquierdo/derecho)
+  ctx.fillStyle = frostingHex;
+  ctx.fillRect(0, 0, w, h);
+
+  // Margen de cobertura superior y lateral exterior (en el corte, el borde exterior queda a x = w)
+  const topCoatPx = 28;
+  const sideCoatPx = 24;
+  const innerW = w - sideCoatPx;
+  const innerH = h - topCoatPx;
+
+  const spongeCount = layers === 1 ? 2 : 3;
+  const fillingRatio = layers === 1 ? 0.22 : 0.17;
+  const totalFillingH = innerH * fillingRatio * layers;
+  const eachFillingH = totalFillingH / layers;
+  const eachSpongeH = (innerH - totalFillingH) / spongeCount;
+
+  const spongeSrc = spongeBundle.crumbMap.image as HTMLCanvasElement;
+  const f1Src = f1Bundle.map.image as HTMLCanvasElement;
+  const f2Src = f2Bundle.map.image as HTMLCanvasElement;
+
+  let curY = topCoatPx;
+  for (let i = 0; i < spongeCount; i++) {
+    // Dibujar piso de bizcochuelo real
+    ctx.drawImage(spongeSrc, 0, 0, 512, 260, 0, curY, innerW, eachSpongeH);
+
+    // Sutil línea de humedad/sombra en la unión bizcochuelo-relleno
+    ctx.fillStyle = 'rgba(42, 20, 8, 0.12)';
+    ctx.fillRect(0, curY, innerW, 4);
+    ctx.fillRect(0, curY + eachSpongeH - 4, innerW, 4);
+
+    curY += eachSpongeH;
+
+    // Dibujar capa de relleno real con borde apenas ondulado
+    if (i < layers) {
+      const fSrc = i === 0 ? f2Src : f1Src; // arriba hacia abajo: capa 2 arriba, capa 1 abajo
+      const actualSrc = layers === 1 ? f1Src : fSrc;
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(0, curY);
+      for (let x = 0; x <= innerW; x += 32) {
+        ctx.lineTo(x, curY + Math.sin(x * 0.05 + i) * 3);
+      }
+      for (let x = innerW; x >= 0; x -= 32) {
+        ctx.lineTo(x, curY + eachFillingH + Math.cos(x * 0.05 + i) * 3);
+      }
+      ctx.closePath();
+      ctx.clip();
+      ctx.drawImage(actualSrc, 0, 0, 512, 220, 0, curY - 4, innerW, eachFillingH + 8);
+      ctx.restore();
+
+      curY += eachFillingH;
+    }
+  }
+
+  // Limpiar texturas auxiliares temporales
+  spongeBundle.crumbMap.dispose();
+  spongeBundle.crumbBump.dispose();
+  spongeBundle.crustMap.dispose();
+  f1Bundle.map.dispose();
+  f1Bundle.bumpMap.dispose();
+  f2Bundle.map.dispose();
+  f2Bundle.bumpMap.dispose();
+
+  const map = new THREE.CanvasTexture(canvas);
+  map.colorSpace = THREE.SRGBColorSpace;
+  const bumpMap = deriveBumpTextureFromCanvas(canvas, 1.75, 1, 1);
+
+  return { map, bumpMap };
+}
+
+/**
+ * Textura realista del interior cortado de una frutilla fresca (borde rojo intenso, pulpa rosada, centro claro)
+ */
+export function createStrawberrySliceTexture(): THREE.CanvasTexture {
+  const [canvas, ctx] = makeCanvas(256, 256);
+  ctx.clearRect(0, 0, 256, 256);
+
+  // Forma acorazonada de frutilla cortada al medio
+  const drawBerryPath = () => {
+    ctx.beginPath();
+    ctx.moveTo(128, 236);
+    ctx.bezierCurveTo(42, 190, 20, 100, 56, 48);
+    ctx.bezierCurveTo(82, 16, 114, 24, 128, 44);
+    ctx.bezierCurveTo(142, 24, 174, 16, 200, 48);
+    ctx.bezierCurveTo(236, 100, 214, 190, 128, 236);
+    ctx.closePath();
+  };
+
+  drawBerryPath();
+  const rad = ctx.createRadialGradient(128, 122, 14, 128, 128, 116);
+  rad.addColorStop(0, '#FFE4E6');
+  rad.addColorStop(0.28, '#F68D97');
+  rad.addColorStop(0.62, '#DC2636');
+  rad.addColorStop(1, '#A6111F');
+  ctx.fillStyle = rad;
+  ctx.fill();
+
+  // Líneas fibrosas radiales sutiles internas
+  ctx.save();
+  drawBerryPath();
+  ctx.clip();
+  ctx.strokeStyle = 'rgba(255, 235, 235, 0.35)';
+  ctx.lineWidth = 3;
+  for (let i = 0; i < 12; i++) {
+    const a = (i / 12) * Math.PI * 2;
+    ctx.beginPath();
+    ctx.moveTo(128, 118);
+    ctx.lineTo(128 + Math.cos(a) * 90, 118 + Math.sin(a) * 95);
+    ctx.stroke();
+  }
+  ctx.restore();
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+/**
+ * Textura de piel exterior de frutilla fresca con semillitas doradas
+ */
+export function createStrawberrySkinTexture(): THREE.CanvasTexture {
+  const [canvas, ctx] = makeCanvas(256, 256);
+  const rand = mulberry32(404);
+  const grad = ctx.createLinearGradient(0, 0, 0, 256);
+  grad.addColorStop(0, '#E32B39');
+  grad.addColorStop(0.55, '#C41624');
+  grad.addColorStop(1, '#980E1B');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, 256, 256);
+
+  // Semillitas doradas (aquenios) en hoyuelos sutiles
+  for (let row = 0; row < 12; row++) {
+    for (let col = 0; col < 12; col++) {
+      const x = (col + (row % 2) * 0.5) * 21 + (rand() - 0.5) * 4;
+      const y = row * 21 + (rand() - 0.5) * 4;
+      ctx.fillStyle = 'rgba(85, 6, 12, 0.38)';
+      ctx.beginPath();
+      ctx.ellipse(x, y, 3.6, 2.4, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#F2C96B';
+      ctx.beginPath();
+      ctx.ellipse(x, y, 2.1, 1.3, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
