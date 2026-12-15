@@ -6,7 +6,13 @@ import {
   STORE_CONFIG,
   type CakeConfigState,
 } from './config/cakeConfig';
-import { CakeViewport3D, type CakeViewMode } from './components/CakeViewport3D';
+import {
+  CakeViewport3D,
+  type CakeAssemblyStage,
+  type CakeViewMode,
+  type CoverAnimationRequest,
+  type FillAnimationRequest,
+} from './components/CakeViewport3D';
 import { ConfiguratorPanel } from './components/ConfiguratorPanel';
 import { CameraARModal } from './components/CameraARModal';
 
@@ -14,9 +20,26 @@ export function App() {
   const [step, setStep] = useState(0);
   const [config, setConfig] = useState<CakeConfigState>(INITIAL_CAKE_STATE);
   const [viewMode, setViewMode] = useState<CakeViewMode>('whole');
+  const [unlockedStage, setUnlockedStage] = useState<CakeAssemblyStage>('blank_size');
+  const [fillAnimRequest, setFillAnimRequest] = useState<FillAnimationRequest>({
+    nonce: 0,
+    target: 'all',
+  });
+  const [coverAnimRequest, setCoverAnimRequest] = useState<CoverAnimationRequest>({
+    nonce: 0,
+    fromNaked: false,
+  });
   const [highlightRole, setHighlightRole] = useState<'filling1' | 'filling2' | 'layers' | null>(null);
   const [arModalOpen, setArModalOpen] = useState(false);
   const [customImageEl, setCustomImageEl] = useState<HTMLImageElement | null>(null);
+
+  const assemblyStage: CakeAssemblyStage = useMemo(() => {
+    if (unlockedStage === 'designed') return 'designed';
+    if (step === 0) return 'blank_size';
+    if (step === 1) return 'sponge_only';
+    if (step === 2) return 'filled_naked';
+    return 'designed';
+  }, [unlockedStage, step]);
 
   const quote = useMemo(() => calculateQuote(config), [config]);
 
@@ -37,16 +60,40 @@ export function App() {
     };
   }, [config.customImage?.dataUrl]);
 
-  // Sincronización inteligente del flujo 3D:
-  // - Paso 1 (Tamaño): torta entera para apreciar volumen real
-  // - Paso 2 (Capas) y Paso 3 (Rellenos): capas abiertas para ver bizcochuelos y rellenos fotográficos
-  // - Paso 4 (Diseño) y Paso 5 (Presupuesto): torta entera (el usuario puede alternar a "Porción cortada" o "Capas" cuando quiera)
+  // Sincronización guiada paso a paso:
+  // - Paso 0 (Tamaño): maqueta blanca neutra (o diseño ya elegido si vuelve atrás)
+  // - Paso 1 (Capas): bizcochuelo solo sin relleno (o interior abierto si ya diseñó)
+  // - Paso 2 (Rellenos): dispara animación "se rellena la torta"
+  // - Paso 3 (Diseño): dispara animación "se tapa la torta con campana y aparece el diseño"
+  // - Paso 4 (Presupuesto): torta entera conservando el diseño elegido
   const handleStepChange = (nextStep: number) => {
     setStep(nextStep);
-    if (nextStep === 1 || nextStep === 2) {
-      setViewMode('exploded');
-    } else {
+
+    if (nextStep === 0) {
       setViewMode('whole');
+    } else if (nextStep === 1) {
+      if (unlockedStage === 'blank_size') {
+        setUnlockedStage('sponge_only');
+      }
+      setViewMode(unlockedStage === 'designed' ? 'exploded' : 'whole');
+    } else if (nextStep === 2) {
+      const firstFillEntry = unlockedStage === 'blank_size' || unlockedStage === 'sponge_only';
+      if (firstFillEntry) {
+        setUnlockedStage('filled_naked');
+      }
+      setViewMode(unlockedStage === 'designed' ? 'exploded' : 'whole');
+      if (firstFillEntry || step < 2) {
+        setFillAnimRequest((prev) => ({ nonce: prev.nonce + 1, target: 'all' }));
+      }
+    } else if (nextStep >= 3) {
+      const firstDesignReveal = unlockedStage !== 'designed';
+      if (firstDesignReveal) {
+        setUnlockedStage('designed');
+      }
+      setViewMode('whole');
+      if (firstDesignReveal) {
+        setCoverAnimRequest((prev) => ({ nonce: prev.nonce + 1, fromNaked: true }));
+      }
     }
   };
 
@@ -54,12 +101,37 @@ export function App() {
     patch: Partial<CakeConfigState>,
     highlight?: 'filling1' | 'filling2' | 'layers'
   ) => {
+    const isFilling1Change = patch.filling1 !== undefined && patch.filling1 !== config.filling1;
+    const isFilling2Change = patch.filling2 !== undefined && patch.filling2 !== config.filling2;
+    const isDesignPresetChange = patch.design !== undefined && patch.design !== config.design;
+    const isDripToggle =
+      patch.hasChocolateDrip !== undefined && patch.hasChocolateDrip !== config.hasChocolateDrip;
+    const isNewCustomImage =
+      patch.customImage?.dataUrl !== undefined &&
+      patch.customImage.dataUrl !== config.customImage?.dataUrl;
+
     setConfig((prev) => ({ ...prev, ...patch }));
+
     if (highlight) {
       setHighlightRole(highlight);
-      if (viewMode === 'whole') {
+      if (unlockedStage === 'designed' && viewMode === 'whole') {
         setViewMode('exploded');
       }
+    }
+
+    if (isFilling1Change) {
+      setFillAnimRequest((prev) => ({ nonce: prev.nonce + 1, target: 'all' }));
+    } else if (isFilling2Change) {
+      setFillAnimRequest((prev) => ({ nonce: prev.nonce + 1, target: 'layer2' }));
+    }
+
+    if (isDesignPresetChange || isDripToggle || isNewCustomImage) {
+      const wasNaked = unlockedStage !== 'designed';
+      if (wasNaked) {
+        setUnlockedStage('designed');
+      }
+      setViewMode('whole');
+      setCoverAnimRequest((prev) => ({ nonce: prev.nonce + 1, fromNaked: wasNaked }));
     }
   };
 
@@ -95,6 +167,17 @@ export function App() {
             config={config}
             customImageEl={customImageEl}
             viewMode={viewMode}
+            assemblyStage={assemblyStage}
+            step={step}
+            fillAnimRequest={fillAnimRequest}
+            coverAnimRequest={coverAnimRequest}
+            onReplayFill={() =>
+              setFillAnimRequest((prev) => ({ nonce: prev.nonce + 1, target: 'all' }))
+            }
+            onReplayCover={() => {
+              setViewMode('whole');
+              setCoverAnimRequest((prev) => ({ nonce: prev.nonce + 1, fromNaked: true }));
+            }}
             onChangeViewMode={setViewMode}
             onOpenCameraAR={() => setArModalOpen(true)}
             highlightRole={highlightRole}

@@ -6,8 +6,8 @@ import {
 } from './bakeryAssets';
 import {
   createFillingTextureBundle,
-  createStrawberrySkinTexture,
-  createStrawberrySliceTexture,
+  createStrawberrySkinBundle,
+  createStrawberrySliceBundle,
 } from './textures';
 
 function mulberry32(seed: number) {
@@ -342,6 +342,9 @@ export function buildRealisticFillingLayer(
 ): BuiltFillingLayer {
   const disposables: Array<{ dispose: () => void }> = [];
   const track = <T extends { dispose: () => void }>(item: T): T => {
+    if ((item as { userData?: { cached?: boolean } }).userData?.cached) {
+      return item;
+    }
     disposables.push(item);
     return item;
   };
@@ -432,25 +435,38 @@ export function buildRealisticFillingLayer(
     ringMesh.castShadow = true;
     group.add(ringMesh);
   } else if (opt.id === 'crema_frutillas') {
-    // Frutillas reales cortadas al medio (piel con semillas + pulpa cortada) incrustadas arriba y en el borde
-    const skinTex = track(createStrawberrySkinTexture());
-    const sliceTex = track(createStrawberrySliceTexture());
+    // Frutillas reales cortadas al medio (piel con hoyuelos 3D + pulpa fibrosa) incrustadas arriba y en el borde
+    const skinBundle = createStrawberrySkinBundle();
+    track(skinBundle.map);
+    track(skinBundle.normalMap);
+    track(skinBundle.roughnessMap);
+    const sliceBundle = createStrawberrySliceBundle();
+    track(sliceBundle.map);
+    track(sliceBundle.normalMap);
 
     const skinMat = track(
       new THREE.MeshPhysicalMaterial({
-        map: skinTex,
-        roughness: 0.16,
-        clearcoat: 0.92,
-        clearcoatRoughness: 0.1,
+        map: skinBundle.map,
+        normalMap: skinBundle.normalMap,
+        normalScale: new THREE.Vector2(1.0, 1.0),
+        roughnessMap: skinBundle.roughnessMap,
+        roughness: 1.0,
+        clearcoat: 0.96,
+        clearcoatRoughness: 0.06,
+        sheen: 0.25,
+        sheenColor: new THREE.Color('#FF808E'),
       })
     );
     const sliceMat = track(
       new THREE.MeshPhysicalMaterial({
-        map: sliceTex,
+        map: sliceBundle.map,
+        normalMap: sliceBundle.normalMap,
+        normalScale: new THREE.Vector2(0.75, 0.75),
         transparent: true,
         alphaTest: 0.25,
-        roughness: 0.22,
-        clearcoat: 0.72,
+        roughness: 0.2,
+        clearcoat: 0.85,
+        clearcoatRoughness: 0.08,
         side: THREE.DoubleSide,
       })
     );
@@ -465,18 +481,22 @@ export function buildRealisticFillingLayer(
       let bx = 0;
       let bz = 0;
       if (shape === 'round') {
-        const rr = Math.sqrt(rand()) * radius * 0.8;
+        const rr = Math.sqrt(rand()) * radius * 0.74;
         const a = rand() * Math.PI * 2;
         bx = Math.cos(a) * rr;
         bz = Math.sin(a) * rr;
       } else {
-        bx = (rand() - 0.5) * width * 0.8;
-        bz = (rand() - 0.5) * depth * 0.78;
+        bx = (rand() - 0.5) * width * 0.74;
+        bz = (rand() - 0.5) * depth * 0.72;
       }
-      const berry = createHalvedStrawberry(skinMat, sliceMat, halfBerryGeos, 0.85 + rand() * 0.42);
+      const berry = createHalvedStrawberry(skinMat, sliceMat, halfBerryGeos, 0.7 + rand() * 0.25);
       // Orientar algunas boca arriba mostrando el corte interior blanco-rosado, otras boca abajo mostrando la piel roja
       const showCutFace = i % 2 === 0;
-      berry.position.set(bx, halfH + (showCutFace ? 0.018 : 0.008), bz);
+      const baseBerryY = halfH + (showCutFace ? 0.012 : 0.004);
+      berry.position.set(bx, baseBerryY, bz);
+      berry.userData.isFillingTopping = true;
+      berry.userData.baseY = baseBerryY;
+      berry.userData.baseScale = berry.scale.x;
       berry.rotation.set(
         showCutFace ? Math.PI + (rand() - 0.5) * 0.35 : (rand() - 0.5) * 0.35,
         rand() * Math.PI * 2,
@@ -492,16 +512,16 @@ export function buildRealisticFillingLayer(
       let sx = 0;
       let sz = 0;
       if (shape === 'round') {
-        sx = Math.cos(a) * (radius * 1.03);
-        sz = Math.sin(a) * (radius * 1.03);
+        sx = Math.cos(a) * (radius * 0.96);
+        sz = Math.sin(a) * (radius * 0.96);
       } else {
         const ca = Math.cos(a);
         const sa = Math.sin(a);
-        const denom = Math.max(Math.abs(ca) / (width * 0.49), Math.abs(sa) / (depth * 0.49));
+        const denom = Math.max(Math.abs(ca) / (width * 0.46), Math.abs(sa) / (depth * 0.46));
         sx = ca / denom;
         sz = sa / denom;
       }
-      const edgeBerry = createHalvedStrawberry(skinMat, sliceMat, halfBerryGeos, 0.72 + rand() * 0.25);
+      const edgeBerry = createHalvedStrawberry(skinMat, sliceMat, halfBerryGeos, 0.52 + rand() * 0.18);
       edgeBerry.position.set(sx, (rand() - 0.5) * height * 0.24, sz);
       // Orientar la cara cortada mirando suavemente hacia afuera
       edgeBerry.lookAt(sx * 2, 0, sz * 2);
@@ -537,7 +557,11 @@ export function buildRealisticFillingLayer(
         oz = (rand() - 0.5) * depth * 0.8;
       }
       const chunk = createBrokenOreoChunk(waferMat, cremeMat, rand);
-      chunk.position.set(ox, halfH + 0.005, oz);
+      const baseChunkY = halfH + 0.005;
+      chunk.position.set(ox, baseChunkY, oz);
+      chunk.userData.isFillingTopping = true;
+      chunk.userData.baseY = baseChunkY;
+      chunk.userData.baseScale = chunk.scale.x;
       chunk.rotation.set((rand() - 0.5) * 0.75, rand() * Math.PI * 2, (rand() - 0.5) * 0.75);
       group.add(chunk);
     }
@@ -564,15 +588,18 @@ export function buildRealisticFillingLayer(
       group.add(chunk);
     }
   } else if (opt.id === 'mousse_maracuya') {
-    // Capa fina de coulis / reducción brillante translúcida de maracuyá con semillitas 3D arriba
+    // Capa fina de coulis / reducción brillante translúcida con refracción real de almíbar
     const coulisMat = track(
       new THREE.MeshPhysicalMaterial({
-        color: '#E59400',
-        roughness: 0.08,
+        color: '#F29D00',
+        roughness: 0.06,
+        transmission: 0.64,
+        thickness: 0.09,
+        ior: 1.38,
+        attenuationColor: new THREE.Color('#D96B00'),
+        attenuationDistance: 0.14,
         clearcoat: 1.0,
-        clearcoatRoughness: 0.05,
-        transparent: true,
-        opacity: 0.76,
+        clearcoatRoughness: 0.04,
       })
     );
     const poolGeo = track(
@@ -581,7 +608,12 @@ export function buildRealisticFillingLayer(
         : new THREE.BoxGeometry(width * 0.78, 0.016, depth * 0.76)
     );
     const poolMesh = new THREE.Mesh(poolGeo, coulisMat);
-    poolMesh.position.y = halfH + 0.016;
+    const poolBaseY = halfH + 0.016;
+    poolMesh.position.y = poolBaseY;
+    poolMesh.userData.isFillingTopping = true;
+    poolMesh.userData.baseY = poolBaseY;
+    poolMesh.userData.baseScale = poolMesh.scale.x;
+    poolMesh.userData.skipAO = true;
     group.add(poolMesh);
 
     const seedMat = track(
@@ -602,7 +634,11 @@ export function buildRealisticFillingLayer(
         sz = (rand() - 0.5) * depth * 0.68;
       }
       const sMesh = new THREE.Mesh(seedGeo, seedMat);
-      sMesh.position.set(sx, halfH + 0.026, sz);
+      const seedBaseY = halfH + 0.026;
+      sMesh.position.set(sx, seedBaseY, sz);
+      sMesh.userData.isFillingTopping = true;
+      sMesh.userData.baseY = seedBaseY;
+      sMesh.userData.baseScale = sMesh.scale.x;
       sMesh.rotation.y = rand() * Math.PI;
       group.add(sMesh);
     }

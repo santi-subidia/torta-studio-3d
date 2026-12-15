@@ -25,30 +25,48 @@ import {
   createEdibleSheetTexture,
   createGanacheSideTexture,
   createLaceDoilyTexture,
+  createMeringueTextureBundle,
+  createPeachFleshBundle,
   createSpongeTextureBundle,
-  createStrawberrySkinTexture,
-  createStrawberrySliceTexture,
+  createStrawberrySkinBundle,
+  createStrawberrySliceBundle,
+  createTopSwirlTextureBundle,
 } from './textures';
 
 export interface AnimatedTier {
   group: THREE.Group;
   baseY: number;
   explodeOffset: number;
+  layerIndex: number;
   role: 'sponge' | 'filling1' | 'filling2';
+}
+
+export interface BuildCakeOptions {
+  includeCutaway?: boolean;
+  includeInterior?: boolean;
+  includeFillings?: boolean;
+  includeExterior?: boolean;
 }
 
 export interface CakeRig {
   root: THREE.Group;
   cakeBody: THREE.Group;
+  blankGroup: THREE.Group;
   interiorGroup: THREE.Group;
   exteriorGroup: THREE.Group;
+  clocheGroup: THREE.Group;
+  clocheMaterials: THREE.MeshPhysicalMaterial[];
   cutawayGroup: THREE.Group;
   cutSliceGroup: THREE.Group;
   cutSliceDir: THREE.Vector3;
   standGroup: THREE.Group;
+  standDoilyMesh: THREE.Mesh | null;
+  plaqueGroup: THREE.Group | null;
   tiers: AnimatedTier[];
   cakeHeight: number;
   cakeRadiusOrHalfWidth: number;
+  ensureCutaway: () => void;
+  updateDedication: (dedication: string) => void;
   dispose: () => void;
 }
 
@@ -85,7 +103,8 @@ function createSlabGeometry(
   width: number,
   depth: number,
   height: number,
-  bevel = 0.012
+  bevel = 0.012,
+  edgeStyle: 'soft' | 'raw_crown' = 'soft'
 ): THREE.BufferGeometry {
   if (shape === 'round') {
     const geo = new THREE.CylinderGeometry(radius, radius, height, 76, 12);
@@ -97,15 +116,24 @@ function createSlabGeometry(
       const y = pos.getY(i);
       const z = pos.getZ(i);
       const rDist = Math.hypot(x, z);
+      const angle = Math.atan2(z, x);
+
+      if (edgeStyle === 'raw_crown' && y > halfH - 0.025 && rDist > radius * 0.8) {
+        // Borde artesanal apenas elevado y ondulado de espátula alta (buttercream moderno)
+        const crownRim =
+          Math.max(0, (rDist - radius * 0.82) / (radius * 0.18)) *
+          (0.011 + Math.sin(angle * 5 + 0.6) * 0.004 + Math.cos(angle * 11) * 0.0025);
+        pos.setY(i, y + crownRim);
+      }
+
       if (rDist > radius * 0.85) {
-        const angle = Math.atan2(z, x);
-        // Borde superior suavemente redondeado como cobertura espatulada a mano (no filo CAD de 90°)
+        // Borde superior suavemente redondeado o filo sutil de espátula
         let topSoften = 0;
-        if (y > halfH - bevelZone) {
+        if (edgeStyle === 'soft' && y > halfH - bevelZone) {
           const t = (y - (halfH - bevelZone)) / bevelZone;
           topSoften = t * t * 0.022;
         }
-        // Micro-variación artesanal imperceptible pero que rompe el aspecto "cilindro de fábrica"
+        // Micro-variación artesanal que rompe el aspecto "cilindro de fábrica"
         const artisanWave =
           Math.sin(angle * 7 + y * 5) * 0.0032 + Math.cos(angle * 13 - y * 8) * 0.0018;
         const scaleR = 1 - topSoften + artisanWave;
@@ -598,6 +626,152 @@ function createRectChocolateDripGeometry(
   return geo;
 }
 
+/**
+ * Construye una sola malla fusionada de motitas finas (cacao amargo o azúcar impalpable) en posiciones dadas
+ */
+function createMergedDustMesh(
+  points: Array<{ x: number; y: number; z: number }>,
+  mat: THREE.Material,
+  rand: () => number,
+  flakeSize = 0.0055
+): THREE.Mesh {
+  const positions: number[] = [];
+  const indices: number[] = [];
+  let vBase = 0;
+
+  for (const pt of points) {
+    const s = flakeSize * (0.65 + rand() * 0.8);
+    const yaw = rand() * Math.PI * 2;
+    const c = Math.cos(yaw);
+    const sn = Math.sin(yaw);
+    // Pequeño triángulo plano ligeramente inclinado para captar luz sin costo de polígonos
+    const p0x = pt.x + c * s;
+    const p0z = pt.z + sn * s;
+    const p1x = pt.x - c * s * 0.7 - sn * s * 0.6;
+    const p1z = pt.z - sn * s * 0.7 + c * s * 0.6;
+    const p2x = pt.x - c * s * 0.5 + sn * s * 0.7;
+    const p2z = pt.z - sn * s * 0.5 - c * s * 0.7;
+
+    positions.push(p0x, pt.y + s * 0.25, p0z, p1x, pt.y, p1z, p2x, pt.y + s * 0.12, p2z);
+    indices.push(vBase, vBase + 1, vBase + 2);
+    vBase += 3;
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.userData.skipAO = true;
+  return mesh;
+}
+
+function stripBoxFaces(geo: THREE.BoxGeometry, omitFaceIndices: number[]): THREE.BoxGeometry {
+  const srcIndex = geo.getIndex()!;
+  const keptIndices: number[] = [];
+  const newGroups: Array<{ start: number; count: number; materialIndex: number }> = [];
+  for (let gIdx = 0; gIdx < geo.groups.length; gIdx++) {
+    const g = geo.groups[gIdx];
+    if (omitFaceIndices.includes(gIdx)) continue;
+    const start = keptIndices.length;
+    for (let k = 0; k < g.count; k++) {
+      keptIndices.push(srcIndex.getX(g.start + k));
+    }
+    newGroups.push({ start, count: g.count, materialIndex: g.materialIndex ?? gIdx });
+  }
+  geo.setIndex(keptIndices);
+  geo.clearGroups();
+  for (const ng of newGroups) {
+    geo.addGroup(ng.start, ng.count, ng.materialIndex);
+  }
+  return geo;
+}
+
+/**
+ * Construye la geometría 3D esculpida de una cara de corte transversal (sin plano rígido):
+ * - Cobertura superior/lateral levemente saliente con filo de cuchillo
+ * - Pisos de bizcochuelo apenas hundidos con micro-rugosidad 3D de miga porosa
+ * - Capas de relleno acolchadas que sobresalen orgánicamente en 3D
+ */
+function createSculptedCutFaceGeometry(
+  width: number,
+  height: number,
+  layers: 1 | 2,
+  coatSides: { left?: boolean; right?: boolean },
+  mirrorU = false
+): THREE.BufferGeometry {
+  const segX = Math.max(28, Math.round(width * 28));
+  const segY = 48;
+  const geo = new THREE.PlaneGeometry(width, height, segX, segY);
+  const pos = geo.attributes.position;
+  const uv = geo.attributes.uv;
+
+  const topCoatFrac = 28 / 512;
+  const sideCoatFrac = 24 / 512;
+  const vTopCoat = 1 - topCoatFrac;
+  const innerHFrac = 1 - topCoatFrac;
+  const fillingRatio = layers === 1 ? 0.22 : 0.17;
+  const bandFrac = innerHFrac * fillingRatio;
+  const spongeCount = layers === 1 ? 2 : 3;
+  const spongeFrac = (innerHFrac - bandFrac * layers) / spongeCount;
+
+  // Coordenadas verticales de cada banda (en espacio v: 0 = abajo, 1 = arriba)
+  const bands: Array<{ v0: number; v1: number }> = [];
+  if (layers === 1) {
+    bands.push({ v0: spongeFrac, v1: spongeFrac + bandFrac });
+  } else {
+    bands.push({ v0: spongeFrac, v1: spongeFrac + bandFrac });
+    bands.push({ v0: spongeFrac * 2 + bandFrac, v1: spongeFrac * 2 + bandFrac * 2 });
+  }
+
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i);
+    const y = pos.getY(i);
+    const uOrig = uv.getX(i);
+    if (mirrorU) {
+      uv.setX(i, 1 - uOrig);
+    }
+
+    const uNorm = x / width + 0.5; // 0 (izq) .. 1 (der)
+    const vNorm = y / height + 0.5; // 0 (abajo) .. 1 (arriba)
+
+    // Mantener perímetro exterior exactamente en z = 0 para unión hermética sin grietas
+    const edgeX = Math.min(uNorm, 1 - uNorm) * 18;
+    const edgeY = Math.min(vNorm, 1 - vNorm) * 20;
+    const edgeFade = Math.min(1, Math.min(edgeX, edgeY));
+
+    const inLeftCoat = coatSides.left && uNorm < sideCoatFrac;
+    const inRightCoat = coatSides.right && uNorm > 1 - sideCoatFrac;
+    const inTopCoat = vNorm > vTopCoat;
+
+    let z = 0;
+    if (inTopCoat || inLeftCoat || inRightCoat) {
+      // Borde firme de cobertura exterior cortada con cuchillo
+      z = 0.004 * edgeFade;
+    } else {
+      const hitBand = bands.find((b) => vNorm >= b.v0 && vNorm <= b.v1);
+      if (hitBand) {
+        const bandT = (vNorm - hitBand.v0) / bandFrac;
+        const pillow = Math.sin(bandT * Math.PI);
+        const smearWave = Math.sin(x * 16 + y * 24) * 0.0022;
+        z = (0.015 * pillow + smearWave * pillow) * edgeFade;
+      } else {
+        // Miga porosa de bizcochuelo apenas hundida con rugosidad 3D real
+        const crumb =
+          Math.sin(x * 38 + y * 31) * Math.cos(x * 23 - y * 43) * 0.0048 +
+          Math.sin(x * 63 + y * 55) * 0.0022;
+        z = (-0.0055 + crumb) * edgeFade;
+      }
+    }
+
+    pos.setZ(i, z);
+  }
+
+  geo.computeVertexNormals();
+  return geo;
+}
+
 function getExteriorPrimaryFrostingColor(state: CakeConfigState): string {
   switch (state.design) {
     case 'choco_ganache':
@@ -614,18 +788,117 @@ function getExteriorPrimaryFrostingColor(state: CakeConfigState): string {
 }
 
 /**
+ * Convierte mallas repetidas dentro de un grupo en InstancedMesh para reducir drásticamente draw calls
+ * sin modificar los objetos originales referenciados por otras vistas (p. ej. exteriorDecorations -> cutaway).
+ */
+function convertRepeatedMeshesToInstanced(
+  targetGroup: THREE.Group,
+  track: <T extends { dispose: () => void }>(item: T) => T,
+  minCount = 3
+): void {
+  targetGroup.updateMatrixWorld(true);
+  const invTarget = new THREE.Matrix4().copy(targetGroup.matrixWorld).invert();
+
+  interface LeafEntry {
+    mesh: THREE.Mesh;
+    topChild: THREE.Object3D;
+    matrix: THREE.Matrix4;
+  }
+
+  const buckets = new Map<
+    string,
+    {
+      geo: THREE.BufferGeometry;
+      mat: THREE.Material;
+      castShadow: boolean;
+      receiveShadow: boolean;
+      skipAO: boolean;
+      entries: LeafEntry[];
+    }
+  >();
+
+  const topChildTotalLeaves = new Map<THREE.Object3D, number>();
+  const topChildBatchedLeaves = new Map<THREE.Object3D, number>();
+
+  for (const topChild of targetGroup.children) {
+    if (topChild instanceof THREE.InstancedMesh) continue;
+    topChild.traverse((node) => {
+      if (node instanceof THREE.Mesh && !(node instanceof THREE.InstancedMesh)) {
+        topChildTotalLeaves.set(topChild, (topChildTotalLeaves.get(topChild) ?? 0) + 1);
+        if (Array.isArray(node.material) || node.userData.noBatch) return;
+
+        const mat = node.material;
+        const skipAO = Boolean(node.userData.skipAO);
+        const key = `${node.geometry.uuid}|${mat.uuid}|${node.castShadow ? 1 : 0}|${node.receiveShadow ? 1 : 0}|${skipAO ? 1 : 0}`;
+
+        const relMatrix = new THREE.Matrix4().multiplyMatrices(invTarget, node.matrixWorld);
+        let bucket = buckets.get(key);
+        if (!bucket) {
+          bucket = {
+            geo: node.geometry,
+            mat,
+            castShadow: node.castShadow,
+            receiveShadow: node.receiveShadow,
+            skipAO,
+            entries: [],
+          };
+          buckets.set(key, bucket);
+        }
+        bucket.entries.push({ mesh: node, topChild, matrix: relMatrix });
+      }
+    });
+  }
+
+  for (const bucket of buckets.values()) {
+    if (bucket.entries.length < minCount) continue;
+    const inst = track(new THREE.InstancedMesh(bucket.geo, bucket.mat, bucket.entries.length));
+    inst.castShadow = bucket.castShadow;
+    inst.receiveShadow = bucket.receiveShadow;
+    if (bucket.skipAO) inst.userData.skipAO = true;
+
+    for (let i = 0; i < bucket.entries.length; i++) {
+      const entry = bucket.entries[i];
+      inst.setMatrixAt(i, entry.matrix);
+      topChildBatchedLeaves.set(
+        entry.topChild,
+        (topChildBatchedLeaves.get(entry.topChild) ?? 0) + 1
+      );
+    }
+    inst.instanceMatrix.needsUpdate = true;
+    targetGroup.add(inst);
+  }
+
+  for (const [topChild, total] of topChildTotalLeaves.entries()) {
+    if (topChildBatchedLeaves.get(topChild) === total) {
+      targetGroup.remove(topChild);
+    }
+  }
+}
+
+/**
  * Construye el modelo 3D completo de la torta:
  * - Plato / pie
  * - Interior con bizcochuelos fotográficos + rellenos PBR orgánicos y trozos 3D
  * - Cobertura exterior completa (5 diseños)
- * - Vista "Porción cortada" (Cutaway) con porción real deslizada hacia afuera
+ * - Vista "Porción cortada" (Cutaway) construida bajo demanda con ensureCutaway()
  */
 export function buildCakeRig(
   state: CakeConfigState,
-  customImageElement: HTMLImageElement | null = null
+  customImageElement: HTMLImageElement | null = null,
+  options: BuildCakeOptions = {}
 ): CakeRig {
+  const {
+    includeCutaway = true,
+    includeInterior = true,
+    includeFillings = true,
+    includeExterior = true,
+  } = options;
+
   const disposables: Array<{ dispose: () => void }> = [];
   const track = <T extends { dispose: () => void }>(item: T): T => {
+    if ((item as { userData?: { cached?: boolean } }).userData?.cached) {
+      return item;
+    }
     disposables.push(item);
     return item;
   };
@@ -664,26 +937,32 @@ export function buildCakeRig(
     })
   );
 
+  let standDoilyMesh: THREE.Mesh | null = null;
+
   if (shape === 'round') {
     const plateR = R + plateMargin;
-    const plateGeo = track(new THREE.CylinderGeometry(plateR, plateR * 0.88, 0.07, 64));
-    const plate = new THREE.Mesh(plateGeo, ceramicMat);
-    plate.position.y = -0.035;
-    plate.receiveShadow = true;
-    plate.castShadow = true;
-    standGroup.add(plate);
-
-    const rimGeo = track(new THREE.TorusGeometry(plateR - 0.02, 0.022, 12, 64));
-    rimGeo.rotateX(Math.PI / 2);
-    const rim = new THREE.Mesh(rimGeo, ceramicMat);
-    rim.position.y = 0.002;
-    standGroup.add(rim);
-
-    const footGeo = track(new THREE.CylinderGeometry(plateR * 0.34, plateR * 0.44, 0.2, 40));
-    const foot = new THREE.Mesh(footGeo, ceramicMat);
-    foot.position.y = -0.17;
-    foot.receiveShadow = true;
-    standGroup.add(foot);
+    // Pie de torta torneado en cerámica artesanal (plato con labio curvo + cuello esbelto + base acampanada)
+    const standProfile = [
+      new THREE.Vector2(0.0, 0.0),
+      new THREE.Vector2(plateR * 0.9, 0.0),
+      new THREE.Vector2(plateR * 0.97, 0.012),
+      new THREE.Vector2(plateR, 0.024),
+      new THREE.Vector2(plateR * 1.01, 0.016),
+      new THREE.Vector2(plateR * 0.985, -0.014),
+      new THREE.Vector2(plateR * 0.88, -0.036),
+      new THREE.Vector2(plateR * 0.36, -0.052),
+      new THREE.Vector2(plateR * 0.23, -0.085),
+      new THREE.Vector2(plateR * 0.19, -0.15),
+      new THREE.Vector2(plateR * 0.27, -0.215),
+      new THREE.Vector2(plateR * 0.43, -0.258),
+      new THREE.Vector2(plateR * 0.45, -0.27),
+      new THREE.Vector2(0.0, -0.27),
+    ];
+    const standGeo = track(new THREE.LatheGeometry(standProfile, 64));
+    const standMesh = new THREE.Mesh(standGeo, ceramicMat);
+    standMesh.castShadow = true;
+    standMesh.receiveShadow = true;
+    standGroup.add(standMesh);
 
     if (state.design === 'crema_frutas') {
       const doilyTex = track(createLaceDoilyTexture());
@@ -702,6 +981,7 @@ export function buildCakeRig(
       doily.receiveShadow = true;
       doily.userData.skipAO = true;
       standGroup.add(doily);
+      standDoilyMesh = doily;
     }
   } else {
     const boardW = W + plateMargin * 2;
@@ -731,113 +1011,173 @@ export function buildCakeRig(
   interiorGroup.name = 'InteriorTiers';
   cakeBody.add(interiorGroup);
 
-  const spongeTexBundle = createSpongeTextureBundle(spongeOpt);
-  track(spongeTexBundle.crumbMap);
-  track(spongeTexBundle.crumbNormal);
-  track(spongeTexBundle.crumbRoughness);
-  track(spongeTexBundle.crustMap);
-  track(spongeTexBundle.crustNormal);
+  let spongeTopMat: THREE.MeshStandardMaterial | null = null;
+  const getSpongeTopMat = (): THREE.MeshStandardMaterial => {
+    if (spongeTopMat) return spongeTopMat;
+    const spongeTexBundle = createSpongeTextureBundle(spongeOpt);
+    track(spongeTexBundle.crumbMap);
+    track(spongeTexBundle.crumbNormal);
+    track(spongeTexBundle.crumbRoughness);
+    track(spongeTexBundle.crustMap);
+    track(spongeTexBundle.crustNormal);
+    spongeTopMat = track(
+      new THREE.MeshStandardMaterial({
+        map: spongeTexBundle.crustMap,
+        normalMap: spongeTexBundle.crustNormal,
+        normalScale: new THREE.Vector2(0.85, 0.85),
+        roughness: 0.9,
+        metalness: 0.0,
+      })
+    );
+    return spongeTopMat;
+  };
 
-  const spongeSideMat = track(
-    new THREE.MeshStandardMaterial({
-      map: spongeTexBundle.crumbMap,
-      normalMap: spongeTexBundle.crumbNormal,
-      normalScale: new THREE.Vector2(1.0, 1.0),
-      roughnessMap: spongeTexBundle.crumbRoughness,
-      roughness: 1.0,
-      metalness: 0.0,
-    })
-  );
-  const spongeTopMat = track(
-    new THREE.MeshStandardMaterial({
-      map: spongeTexBundle.crustMap,
-      normalMap: spongeTexBundle.crustNormal,
-      normalScale: new THREE.Vector2(0.85, 0.85),
-      roughness: 0.9,
-      metalness: 0.0,
-    })
-  );
-
+  const spongeCount = state.layers === 1 ? 2 : 3;
   const tiers: AnimatedTier[] = [];
   const innerInset = 0.04;
   const innerR = Math.max(0.2, R - innerInset);
   const innerW = Math.max(0.4, W - innerInset * 2);
   const innerD = Math.max(0.3, D - innerInset * 2);
 
-  const spongeCount = state.layers === 1 ? 2 : 3;
-  const fillingRatio = state.layers === 1 ? 0.24 : 0.18;
-  const totalFillingH = H * fillingRatio * state.layers;
-  const eachFillingH = totalFillingH / state.layers;
-  const eachSpongeH = (H - totalFillingH) / spongeCount;
+  if (includeInterior) {
+    const spongeTexBundle = createSpongeTextureBundle(spongeOpt);
+    track(spongeTexBundle.crumbMap);
+    track(spongeTexBundle.crumbNormal);
+    track(spongeTexBundle.crumbRoughness);
+    track(spongeTexBundle.crustMap);
+    track(spongeTexBundle.crustNormal);
 
-  const spongeGeo = track(createOrganicSpongeGeometry(shape, innerR, innerW, innerD, eachSpongeH));
-
-  let filling1MatForCutaway: THREE.MeshPhysicalMaterial | null = null;
-  let filling2MatForCutaway: THREE.MeshPhysicalMaterial | null = null;
-
-  let currentY = standTopY;
-  const explodeStep = state.layers === 1 ? 0.34 : 0.26;
-  let partIdx = 0;
-
-  for (let sIdx = 0; sIdx < spongeCount; sIdx++) {
-    const sGroup = new THREE.Group();
-    const sMesh = new THREE.Mesh(
-      spongeGeo,
-      shape === 'round' ? [spongeSideMat, spongeTopMat, spongeTopMat] : [spongeTopMat, spongeSideMat]
+    const spongeSideMat = track(
+      new THREE.MeshStandardMaterial({
+        map: spongeTexBundle.crumbMap,
+        normalMap: spongeTexBundle.crumbNormal,
+        normalScale: new THREE.Vector2(1.0, 1.0),
+        roughnessMap: spongeTexBundle.crumbRoughness,
+        roughness: 1.0,
+        metalness: 0.0,
+      })
     );
-    sMesh.castShadow = true;
-    sMesh.receiveShadow = true;
-    sGroup.add(sMesh);
+    const sTopMat = getSpongeTopMat();
 
-    const centerY = currentY + eachSpongeH / 2;
-    sGroup.position.y = centerY;
-    interiorGroup.add(sGroup);
+    const fillingRatio = state.layers === 1 ? 0.24 : 0.18;
+    const totalFillingH = H * fillingRatio * state.layers;
+    const eachFillingH = totalFillingH / state.layers;
+    const eachSpongeH = (H - totalFillingH) / spongeCount;
 
-    tiers.push({
-      group: sGroup,
-      baseY: centerY,
-      explodeOffset: partIdx * explodeStep,
-      role: 'sponge',
-    });
+    const spongeGeo = track(createOrganicSpongeGeometry(shape, innerR, innerW, innerD, eachSpongeH));
 
-    currentY += eachSpongeH;
-    partIdx++;
+    let currentY = standTopY;
+    const explodeStep = state.layers === 1 ? 0.34 : 0.26;
+    let partIdx = 0;
 
-    if (sIdx < state.layers) {
-      const isSecond = sIdx === 1;
-      const activeOpt = isSecond ? filling2Opt : filling1Opt;
-      const builtFilling = buildRealisticFillingLayer(
-        activeOpt,
-        shape,
-        innerR + 0.014,
-        innerW + 0.028,
-        innerD + 0.028,
-        eachFillingH,
-        sIdx + 1 + state.guests
+    for (let sIdx = 0; sIdx < spongeCount; sIdx++) {
+      const sGroup = new THREE.Group();
+      const sMesh = new THREE.Mesh(
+        spongeGeo,
+        shape === 'round' ? [spongeSideMat, sTopMat, sTopMat] : [sTopMat, spongeSideMat]
       );
-      track(builtFilling);
+      sMesh.castShadow = true;
+      sMesh.receiveShadow = true;
+      sGroup.add(sMesh);
 
-      if (isSecond) {
-        filling2MatForCutaway = builtFilling.material;
-      } else {
-        filling1MatForCutaway = builtFilling.material;
-      }
-
-      const fCenterY = currentY + eachFillingH / 2;
-      builtFilling.group.position.y = fCenterY;
-      interiorGroup.add(builtFilling.group);
+      const centerY = currentY + eachSpongeH / 2;
+      sGroup.position.y = centerY;
+      interiorGroup.add(sGroup);
 
       tiers.push({
-        group: builtFilling.group,
-        baseY: fCenterY,
+        group: sGroup,
+        baseY: centerY,
         explodeOffset: partIdx * explodeStep,
-        role: isSecond ? 'filling2' : 'filling1',
+        layerIndex: sIdx,
+        role: 'sponge',
       });
 
-      currentY += eachFillingH;
+      currentY += eachSpongeH;
       partIdx++;
+
+      if (sIdx < state.layers) {
+        if (includeFillings) {
+          const isSecond = sIdx === 1;
+          const activeOpt = isSecond ? filling2Opt : filling1Opt;
+          const builtFilling = buildRealisticFillingLayer(
+            activeOpt,
+            shape,
+            innerR + 0.014,
+            innerW + 0.028,
+            innerD + 0.028,
+            eachFillingH,
+            sIdx + 1 + state.guests
+          );
+          track(builtFilling);
+
+          const fCenterY = currentY + eachFillingH / 2;
+          builtFilling.group.position.y = fCenterY;
+          interiorGroup.add(builtFilling.group);
+
+          tiers.push({
+            group: builtFilling.group,
+            baseY: fCenterY,
+            explodeOffset: partIdx * explodeStep,
+            layerIndex: sIdx,
+            role: isSecond ? 'filling2' : 'filling1',
+          });
+        }
+
+        currentY += eachFillingH;
+        partIdx++;
+      }
     }
   }
+
+  // ------------------------------------------------------------------
+  // 2B. MAQUETA BLANCA NEUTRA (PASO 1: TAMAÑO SIN DISEÑO)
+  // ------------------------------------------------------------------
+  const blankGroup = new THREE.Group();
+  blankGroup.name = 'BlankSizeCake';
+  blankGroup.visible = false;
+  cakeBody.add(blankGroup);
+
+  const blankSideBundle = createButtercreamTextureBundle('#FAF5EC', 'buttercream');
+  track(blankSideBundle.map);
+  track(blankSideBundle.normalMap);
+  track(blankSideBundle.roughnessMap);
+
+  const blankTopBundle = createTopSwirlTextureBundle('#FBF7F0', 'buttercream');
+  track(blankTopBundle.map);
+  track(blankTopBundle.normalMap);
+  track(blankTopBundle.roughnessMap);
+
+  const blankSideMat = track(
+    new THREE.MeshPhysicalMaterial({
+      map: blankSideBundle.map,
+      normalMap: blankSideBundle.normalMap,
+      normalScale: new THREE.Vector2(0.42, 0.42),
+      roughnessMap: blankSideBundle.roughnessMap,
+      roughness: 1.0,
+      sheen: 0.3,
+      sheenColor: new THREE.Color('#FFFBF5'),
+    })
+  );
+  const blankTopMat = track(
+    new THREE.MeshPhysicalMaterial({
+      map: blankTopBundle.map,
+      normalMap: blankTopBundle.normalMap,
+      normalScale: new THREE.Vector2(0.38, 0.38),
+      roughnessMap: blankTopBundle.roughnessMap,
+      roughness: 1.0,
+      sheen: 0.3,
+      sheenColor: new THREE.Color('#FFFBF5'),
+    })
+  );
+  const blankShellGeo = track(createSlabGeometry(shape, R, W, D, H, 0.022, 'soft'));
+  const blankMesh = new THREE.Mesh(
+    blankShellGeo,
+    shape === 'round' ? [blankSideMat, blankTopMat, blankTopMat] : [blankTopMat, blankSideMat]
+  );
+  blankMesh.position.y = H / 2;
+  blankMesh.castShadow = true;
+  blankMesh.receiveShadow = true;
+  blankGroup.add(blankMesh);
 
   // ------------------------------------------------------------------
   // 3. COBERTURA EXTERIOR Y DECORACIONES 3D (TORTA ENTERA)
@@ -846,12 +1186,11 @@ export function buildCakeRig(
   exteriorGroup.name = 'ExteriorDesign';
   cakeBody.add(exteriorGroup);
 
-  const shellGeo = track(createSlabGeometry(shape, R, W, D, H, 0.02));
   const rand = mulberry32(state.guests * 31 + state.design.length * 97);
 
   // Guardamos los materiales de pared/tapa exterior y los adornos discretos para reutilizarlos en "Porción cortada"
-  let extSideMat: THREE.Material;
-  let extTopMat: THREE.Material;
+  let extSideMat!: THREE.Material;
+  let extTopMat!: THREE.Material;
   const exteriorDecorations: Array<{
     obj: THREE.Object3D;
     kind: 'wide' | 'fine';
@@ -867,17 +1206,33 @@ export function buildCakeRig(
   let sliceRosetteTemplate: { geo: THREE.BufferGeometry; mat: THREE.Material } | null = null;
   let slicePeachTemplate: { geo: THREE.BufferGeometry; mat: THREE.Material } | null = null;
 
-  if (state.design === 'choco_ganache') {
+  if (includeExterior) {
+    const useRawCrown =
+      state.design === 'buttercream_mariposas' ||
+      (state.design === 'liso_personalizado' && !state.hasChocolateDrip);
+    const shellGeo = track(
+      createSlabGeometry(shape, R, W, D, H, 0.02, useRawCrown ? 'raw_crown' : 'soft')
+    );
+
+    if (state.design === 'choco_ganache') {
     const { map: sideMap, normalMap: sideNormal, roughnessMap: sideRoughness } =
       createGanacheSideTexture();
     track(sideMap);
     track(sideNormal);
     track(sideRoughness);
 
+    const topSwirl = createTopSwirlTextureBundle('#3B1C10', 'ganache');
+    track(topSwirl.map);
+    track(topSwirl.normalMap);
+    track(topSwirl.roughnessMap);
+
     const ganacheTopMat = track(
       new THREE.MeshPhysicalMaterial({
-        color: '#3B1C10',
-        roughness: 0.26,
+        map: topSwirl.map,
+        normalMap: topSwirl.normalMap,
+        normalScale: new THREE.Vector2(0.85, 0.85),
+        roughnessMap: topSwirl.roughnessMap,
+        roughness: 1.0,
         clearcoat: 0.68,
         clearcoatRoughness: 0.2,
       })
@@ -965,6 +1320,7 @@ export function buildCakeRig(
     const innerBoundW = Math.max(0.35, W - rosetteRadius * 4.1);
     const innerBoundD = Math.max(0.3, D - rosetteRadius * 4.1);
 
+    const cocoaDustPts: Array<{ x: number; y: number; z: number }> = [];
     for (let i = 0; i < 108; i++) {
       let x = 0;
       let z = 0;
@@ -991,19 +1347,44 @@ export function buildCakeRig(
           useCurl ? curlGeo : shavingGeo,
           i % 4 === 0 ? shavingMat2 : shavingMat1
         );
-      shard.position.set(x, moundY, z);
+      shard.position.set(x, moundY - (glbCurl ? 0.028 : 0), z);
       shard.rotation.set(rand() * 1.4, rand() * Math.PI * 2, rand() * 1.2);
       if (!glbCurl) {
         shard.scale.setScalar(0.7 + rand() * 0.85);
       }
       shard.castShadow = true;
       addExteriorDeco(shard, 'fine');
+
+      if (i % 2 === 0) {
+        cocoaDustPts.push({
+          x: x + (rand() - 0.5) * 0.04,
+          y: moundY + 0.022 + rand() * 0.015,
+          z: z + (rand() - 0.5) * 0.04,
+        });
+      }
     }
+
+    // Fino espolvoreado de cacao amargo sobre el montículo central
+    const cocoaDustMat = track(
+      new THREE.MeshStandardMaterial({
+        color: '#5C301C',
+        roughness: 0.94,
+        side: THREE.DoubleSide,
+      })
+    );
+    const cocoaDust = createMergedDustMesh(cocoaDustPts, cocoaDustMat, rand, 0.0052);
+    track(cocoaDust.geometry);
+    exteriorGroup.add(cocoaDust);
   } else if (state.design === 'crema_frutas') {
     const chantillyTex = createButtercreamTextureBundle('#F7EFE3', 'chantilly');
     track(chantillyTex.map);
     track(chantillyTex.normalMap);
     track(chantillyTex.roughnessMap);
+
+    const chantillyTopTex = createTopSwirlTextureBundle('#F7EFE3', 'chantilly');
+    track(chantillyTopTex.map);
+    track(chantillyTopTex.normalMap);
+    track(chantillyTopTex.roughnessMap);
 
     const creamMat = track(
       new THREE.MeshPhysicalMaterial({
@@ -1011,6 +1392,17 @@ export function buildCakeRig(
         normalMap: chantillyTex.normalMap,
         normalScale: new THREE.Vector2(0.75, 0.75),
         roughnessMap: chantillyTex.roughnessMap,
+        roughness: 1.0,
+        sheen: 0.65,
+        sheenColor: new THREE.Color('#FFFDF8'),
+      })
+    );
+    const creamTopMat = track(
+      new THREE.MeshPhysicalMaterial({
+        map: chantillyTopTex.map,
+        normalMap: chantillyTopTex.normalMap,
+        normalScale: new THREE.Vector2(0.75, 0.75),
+        roughnessMap: chantillyTopTex.roughnessMap,
         roughness: 1.0,
         sheen: 0.65,
         sheenColor: new THREE.Color('#FFFDF8'),
@@ -1025,9 +1417,12 @@ export function buildCakeRig(
       })
     );
     extSideMat = creamMat;
-    extTopMat = creamMat;
+    extTopMat = creamTopMat;
 
-    const shellMesh = new THREE.Mesh(shellGeo, creamMat);
+    const shellMesh = new THREE.Mesh(
+      shellGeo,
+      shape === 'round' ? [creamMat, creamTopMat, creamTopMat] : [creamTopMat, creamMat]
+    );
     shellMesh.position.y = H / 2;
     shellMesh.castShadow = true;
     shellMesh.receiveShadow = true;
@@ -1039,28 +1434,63 @@ export function buildCakeRig(
     sliceRosetteTemplate = { geo: rosetteGeo, mat: creamPipingMat };
     const topPts = samplePerimeter(shape, R, W, D, rosetteCount, rosetteR * 0.95);
 
-    // Gajos curvos reales de durazno en almíbar con brillo translúcido
+    // Gajos curvos de durazno en almíbar con translucidez física (Subsurface) + textura fibrosa
+    const peachTex = createPeachFleshBundle();
+    track(peachTex.map);
+    track(peachTex.normalMap);
+    track(peachTex.roughnessMap);
+
     const peachMat = track(
       new THREE.MeshPhysicalMaterial({
-        color: '#F7A214',
-        roughness: 0.12,
-        clearcoat: 0.95,
-        clearcoatRoughness: 0.08,
-        sheen: 0.2,
+        color: '#FF9A14',
+        map: peachTex.map,
+        normalMap: peachTex.normalMap,
+        normalScale: new THREE.Vector2(0.7, 0.7),
+        roughnessMap: peachTex.roughnessMap,
+        roughness: 1.0,
+        transmission: 0.18,
+        thickness: 0.18,
+        ior: 1.42,
+        attenuationColor: new THREE.Color('#E05600'),
+        attenuationDistance: 0.14,
+        clearcoat: 1.0,
+        clearcoatRoughness: 0.04,
+        sheen: 0.25,
         sheenColor: new THREE.Color('#FFD275'),
       })
     );
     const peachGeo = track(createCurvedPeachWedgeGeometry(rosetteR * 0.72));
     slicePeachTemplate = { geo: peachGeo, mat: peachMat };
 
-    // Merenguitos rizados artesanales con tono vainilla tostado suave para buen contraste
+    // Merenguitos rizados horneados (punta apenas tostada + textura crocante mate)
+    const meringueTex = createMeringueTextureBundle();
+    track(meringueTex.map);
+    track(meringueTex.normalMap);
+    track(meringueTex.roughnessMap);
+
     const meringueMat = track(
       new THREE.MeshStandardMaterial({
-        color: '#EBD9C3',
-        roughness: 0.82,
+        map: meringueTex.map,
+        normalMap: meringueTex.normalMap,
+        normalScale: new THREE.Vector2(0.65, 0.65),
+        roughnessMap: meringueTex.roughnessMap,
+        roughness: 1.0,
       })
     );
     const meringueGeo = track(createFlutedMeringueGeometry(rosetteR * 0.44));
+
+    const dewMat = track(
+      new THREE.MeshPhysicalMaterial({
+        color: '#FFFFFF',
+        roughness: 0.03,
+        transmission: 0.9,
+        ior: 1.34,
+        thickness: 0.03,
+        clearcoat: 1.0,
+      })
+    );
+    const dewGeo = track(new THREE.SphereGeometry(0.009, 7, 6));
+    const sugarDustPts: Array<{ x: number; y: number; z: number }> = [];
 
     for (let i = 0; i < topPts.length; i++) {
       const pt = topPts[i];
@@ -1075,10 +1505,16 @@ export function buildCakeRig(
 
       const peachGlb = cloneBakeryModel('peach_wedge', rosetteR * 1.45);
       const peach = peachGlb ?? new THREE.Mesh(peachGeo, peachMat);
-      peach.position.set(pt.x, H + rosetteR * 1.12, pt.z);
+      peach.position.set(pt.x, H + rosetteR * (peachGlb ? 0.85 : 1.12), pt.z);
       peach.rotation.set(0.32, -pt.angle + 0.5, 0.22);
       peach.castShadow = true;
       addExteriorDeco(peach, 'wide');
+
+      // Gotita brillante de almíbar sobre el gajo de durazno
+      const pDew = new THREE.Mesh(dewGeo, dewMat);
+      pDew.position.set(pt.x + (rand() - 0.5) * 0.03, H + rosetteR * 1.32, pt.z + (rand() - 0.5) * 0.03);
+      pDew.userData.skipAO = true;
+      addExteriorDeco(pDew, 'fine');
 
       const nextPt = topPts[(i + 1) % topPts.length];
       const mx = (pt.x + nextPt.x) * 0.5;
@@ -1088,27 +1524,43 @@ export function buildCakeRig(
       mer.rotation.z = (rand() - 0.5) * 0.25;
       mer.castShadow = true;
       addExteriorDeco(mer, 'wide');
+
+      sugarDustPts.push({ x: mx, y: H + rosetteR * 0.65, z: mz });
     }
 
-    // Centro abundante con FRUTILLAS 3D ESCULPIDAS (mitades + enteras con cáliz) y HOJAS DE MENTA fresca
-    const sliceTex = track(createStrawberrySliceTexture());
-    const skinTex = track(createStrawberrySkinTexture());
+    // Centro abundante con FRUTILLAS 3D ESCULPIDAS (piel con hoyuelos + pulpa húmeda) y HOJAS DE MENTA fresca
+    const sliceBundle = createStrawberrySliceBundle();
+    track(sliceBundle.map);
+    track(sliceBundle.normalMap);
+    const skinBundle = createStrawberrySkinBundle();
+    track(skinBundle.map);
+    track(skinBundle.normalMap);
+    track(skinBundle.roughnessMap);
+
     const sliceFaceMat = track(
       new THREE.MeshPhysicalMaterial({
-        map: sliceTex,
+        map: sliceBundle.map,
+        normalMap: sliceBundle.normalMap,
+        normalScale: new THREE.Vector2(0.75, 0.75),
         transparent: true,
         alphaTest: 0.22,
-        roughness: 0.18,
-        clearcoat: 0.85,
-        clearcoatRoughness: 0.1,
+        roughness: 0.16,
+        clearcoat: 0.9,
+        clearcoatRoughness: 0.08,
         side: THREE.DoubleSide,
       })
     );
     const skinBackMat = track(
       new THREE.MeshPhysicalMaterial({
-        map: skinTex,
-        roughness: 0.15,
-        clearcoat: 0.92,
+        map: skinBundle.map,
+        normalMap: skinBundle.normalMap,
+        normalScale: new THREE.Vector2(1.0, 1.0),
+        roughnessMap: skinBundle.roughnessMap,
+        roughness: 1.0,
+        clearcoat: 0.96,
+        clearcoatRoughness: 0.05,
+        sheen: 0.28,
+        sheenColor: new THREE.Color('#FF808C'),
       })
     );
     const calyxMat = track(
@@ -1164,10 +1616,10 @@ export function buildCakeRig(
 
       // Alternar frutillas enteras 3D (con cáliz verde) y mitades 3D acorazonadas mostrando pulpa y semillas
       if (i % 4 === 0) {
-        const glbWhole = cloneBakeryModel('strawberry_whole', 0.2 * (0.85 + rand() * 0.3));
+        const glbWhole = cloneBakeryModel('strawberry_whole', 0.21 * (0.85 + rand() * 0.3));
         if (glbWhole) {
-          glbWhole.position.set(x, baseY - 0.015, z);
-          glbWhole.rotation.set((rand() - 0.5) * 0.5, rand() * Math.PI * 2, (rand() - 0.5) * 0.5);
+          glbWhole.position.set(x, baseY - 0.045, z);
+          glbWhole.rotation.set((rand() - 0.5) * 0.48, rand() * Math.PI * 2, (rand() - 0.5) * 0.48);
           addExteriorDeco(glbWhole, 'fine');
         } else {
           const wholeGroup = new THREE.Group();
@@ -1183,11 +1635,22 @@ export function buildCakeRig(
           wholeGroup.scale.setScalar(0.85 + rand() * 0.32);
           addExteriorDeco(wholeGroup, 'fine');
         }
+
+        // Gotita de rocío / almíbar sobre algunas frutillas enteras
+        const dew = new THREE.Mesh(dewGeo, dewMat);
+        dew.position.set(x + (rand() - 0.5) * 0.03, baseY + 0.095, z + (rand() - 0.5) * 0.03);
+        dew.userData.skipAO = true;
+        addExteriorDeco(dew, 'fine');
       } else {
+        const showCutUp = i % 3 !== 0;
         const glbHalf = cloneBakeryModel('strawberry_half', 0.21 * (0.85 + rand() * 0.32));
         if (glbHalf) {
-          glbHalf.position.set(x, baseY, z);
-          glbHalf.rotation.set((rand() - 0.5) * 0.45 + 0.25, -radialAngle + Math.PI / 2, (rand() - 0.5) * 0.35);
+          glbHalf.position.set(x, baseY + (showCutUp ? 0.045 : -0.015), z);
+          glbHalf.rotation.set(
+            (showCutUp ? Math.PI : 0) + (rand() - 0.5) * 0.42 + 0.2,
+            -radialAngle + Math.PI / 2,
+            (rand() - 0.5) * 0.32
+          );
           addExteriorDeco(glbHalf, 'fine');
         } else {
           const halfGroup = new THREE.Group();
@@ -1200,7 +1663,6 @@ export function buildCakeRig(
           cutFace.userData.skipAO = true;
           halfGroup.add(cutFace);
 
-          const showCutUp = i % 3 !== 0;
           halfGroup.position.set(x, baseY + (showCutUp ? 0.015 : 0.004), z);
           halfGroup.rotation.set(
             (showCutUp ? Math.PI : 0) + (rand() - 0.5) * 0.42 + 0.22,
@@ -1211,17 +1673,37 @@ export function buildCakeRig(
           addExteriorDeco(halfGroup, 'fine');
         }
       }
+
+      if (i % 2 === 0) {
+        sugarDustPts.push({
+          x: x + (rand() - 0.5) * 0.04,
+          y: baseY + 0.068,
+          z: z + (rand() - 0.5) * 0.04,
+        });
+      }
     }
 
+    // Sutil espolvoreado de azúcar impalpable sobre frutas y merenguitos
+    const sugarDustMat = track(
+      new THREE.MeshStandardMaterial({
+        color: '#FFFDF8',
+        roughness: 0.96,
+        side: THREE.DoubleSide,
+      })
+    );
+    const sugarDust = createMergedDustMesh(sugarDustPts, sugarDustMat, rand, 0.0045);
+    track(sugarDust.geometry);
+    exteriorGroup.add(sugarDust);
+
     // Hojas frescas de menta 3D intercaladas para contraste botánico natural
-    const mintCount = Math.max(5, Math.round(topPts.length * 0.65));
+    const mintCount = Math.max(6, Math.round(topPts.length * 0.75));
     for (let m = 0; m < mintCount; m++) {
       const pt = topPts[Math.floor((m / mintCount) * topPts.length) % topPts.length];
-      const glbMint = cloneBakeryModel('mint_leaf', 0.16);
+      const glbMint = cloneBakeryModel('mint_leaf', 0.17);
       const leaf = glbMint ?? new THREE.Mesh(mintGeo, mintMat);
-      leaf.position.set(pt.x * 0.84, H + 0.065, pt.z * 0.84);
-      leaf.rotation.set(0.25 + rand() * 0.25, -pt.angle + (rand() - 0.5) * 0.7, (rand() - 0.5) * 0.35);
-      leaf.scale.setScalar(0.85 + rand() * 0.4);
+      leaf.position.set(pt.x * 0.78, H + 0.095, pt.z * 0.78);
+      leaf.rotation.set(0.18 + rand() * 0.22, -pt.angle + (rand() - 0.5) * 0.6, (rand() - 0.5) * 0.3);
+      leaf.scale.multiplyScalar(0.95 + rand() * 0.4);
       leaf.castShadow = true;
       addExteriorDeco(leaf, 'fine');
     }
@@ -1232,7 +1714,7 @@ export function buildCakeRig(
     track(sideNormal);
     track(sideRoughness);
 
-    const topButterTex = createButtercreamTextureBundle('#F7F5F9', 'buttercream');
+    const topButterTex = createTopSwirlTextureBundle('#F7F5F9', 'buttercream');
     track(topButterTex.map);
     track(topButterTex.normalMap);
     track(topButterTex.roughnessMap);
@@ -1446,12 +1928,27 @@ export function buildCakeRig(
     track(smoothTex.normalMap);
     track(smoothTex.roughnessMap);
 
+    const smoothTopTex = createTopSwirlTextureBundle(state.customBaseColor, 'buttercream');
+    track(smoothTopTex.map);
+    track(smoothTopTex.normalMap);
+    track(smoothTopTex.roughnessMap);
+
     const baseMat = track(
       new THREE.MeshPhysicalMaterial({
         map: smoothTex.map,
         normalMap: smoothTex.normalMap,
         normalScale: new THREE.Vector2(0.65, 0.65),
         roughnessMap: smoothTex.roughnessMap,
+        roughness: 1.0,
+        sheen: 0.35,
+      })
+    );
+    const smoothTopMat = track(
+      new THREE.MeshPhysicalMaterial({
+        map: smoothTopTex.map,
+        normalMap: smoothTopTex.normalMap,
+        normalScale: new THREE.Vector2(0.65, 0.65),
+        roughnessMap: smoothTopTex.roughnessMap,
         roughness: 1.0,
         sheen: 0.35,
       })
@@ -1463,9 +1960,12 @@ export function buildCakeRig(
       })
     );
     extSideMat = baseMat;
-    extTopMat = baseMat;
+    extTopMat = smoothTopMat;
 
-    const shellMesh = new THREE.Mesh(shellGeo, baseMat);
+    const shellMesh = new THREE.Mesh(
+      shellGeo,
+      shape === 'round' ? [baseMat, smoothTopMat, smoothTopMat] : [smoothTopMat, baseMat]
+    );
     shellMesh.position.y = H / 2;
     shellMesh.castShadow = true;
     shellMesh.receiveShadow = true;
@@ -1627,8 +2127,12 @@ export function buildCakeRig(
     }
   }
 
+    // Agrupar adornos repetidos en InstancedMesh manteniendo intacto exteriorDecorations para cutaway
+    convertRepeatedMeshesToInstanced(exteriorGroup, track, 3);
+  }
+
   // ------------------------------------------------------------------
-  // 4. VISTA "PORCIÓN CORTADA" (CUTAWAY CON PORCIÓN DESLIZADA Y DECORACIÓN COMPLETA)
+  // 4. VISTA "PORCIÓN CORTADA" (CUTAWAY BAJO DEMANDA CON CORTE 3D ESCULPIDO)
   // ------------------------------------------------------------------
   const cutawayGroup = new THREE.Group();
   cutawayGroup.name = 'CutawayView';
@@ -1639,13 +2143,26 @@ export function buildCakeRig(
   cutSliceGroup.name = 'CutSlice';
   cutawayGroup.add(cutSliceGroup);
 
-  const frostingHex = getExteriorPrimaryFrostingColor(state);
+  // Dirección en la que se desliza suavemente la porción cortada
+  const cutSliceDir =
+    shape === 'round'
+      ? new THREE.Vector3(Math.sin(Math.PI * 0.245), 0, Math.cos(Math.PI * 0.245)).normalize()
+      : new THREE.Vector3(0, 0, 1);
+
+  let cutawayBuilt = false;
+  const ensureCutaway = () => {
+    if (cutawayBuilt || !includeExterior) return;
+    cutawayBuilt = true;
+
+    const crumbMatForCut = getSpongeTopMat();
+    const frostingHex = getExteriorPrimaryFrostingColor(state);
   const crossSec = createCrossSectionTexture(
     spongeOpt,
     filling1Opt,
     filling2Opt,
     state.layers,
-    frostingHex
+    frostingHex,
+    { right: true }
   );
   track(crossSec.map);
   track(crossSec.normalMap);
@@ -1655,20 +2172,130 @@ export function buildCakeRig(
     new THREE.MeshStandardMaterial({
       map: crossSec.map,
       normalMap: crossSec.normalMap,
-      normalScale: new THREE.Vector2(0.9, 0.9),
+      normalScale: new THREE.Vector2(0.95, 0.95),
       roughnessMap: crossSec.roughnessMap,
       roughness: 1.0,
-      side: THREE.DoubleSide,
     })
   );
 
-  // Dirección en la que se desliza suavemente la porción cortada
-  const cutSliceDir = new THREE.Vector3(0.7, 0, 0.7).normalize();
+  // Alturas locales de bandas de relleno para trozos 3D incrustados y brillo cremoso
+  const topCoatFrac = 28 / 512;
+  const cutInnerH = H * (1 - topCoatFrac);
+  const cutFillingRatio = state.layers === 1 ? 0.22 : 0.17;
+  const cutBandH = cutInnerH * cutFillingRatio;
+  const cutSpongeH = (cutInnerH - cutBandH * state.layers) / spongeCount;
+
+  const cutBandSpecs: Array<{ localY: number; optId: string }> = [];
+  if (state.layers === 1) {
+    const yFromBottom = cutSpongeH + cutBandH / 2;
+    cutBandSpecs.push({ localY: yFromBottom - H / 2, optId: filling1Opt.id });
+  } else if (state.layers === 2) {
+    const y1 = cutSpongeH + cutBandH / 2;
+    const y2 = cutSpongeH * 2 + cutBandH * 1.5;
+    cutBandSpecs.push({ localY: y1 - H / 2, optId: filling1Opt.id });
+    cutBandSpecs.push({ localY: y2 - H / 2, optId: filling2Opt.id });
+  }
+
+  // Trozos 3D realistas incrustados en las caras del corte (frutillas cortadas, Oreo, semillas de maracuyá)
+  const cutHalfBerryGeos = createSculptedHalfStrawberryGeometries();
+  track(cutHalfBerryGeos.backGeo);
+  track(cutHalfBerryGeos.cutFaceGeo);
+  const cutBerrySkinBundle = createStrawberrySkinBundle();
+  track(cutBerrySkinBundle.map);
+  track(cutBerrySkinBundle.normalMap);
+  track(cutBerrySkinBundle.roughnessMap);
+  const cutBerrySliceBundle = createStrawberrySliceBundle();
+  track(cutBerrySliceBundle.map);
+  track(cutBerrySliceBundle.normalMap);
+  const cutBerrySkinMat = track(
+    new THREE.MeshPhysicalMaterial({
+      map: cutBerrySkinBundle.map,
+      normalMap: cutBerrySkinBundle.normalMap,
+      roughnessMap: cutBerrySkinBundle.roughnessMap,
+      roughness: 1.0,
+      clearcoat: 0.96,
+    })
+  );
+  const cutBerrySliceMat = track(
+    new THREE.MeshPhysicalMaterial({
+      map: cutBerrySliceBundle.map,
+      normalMap: cutBerrySliceBundle.normalMap,
+      transparent: true,
+      alphaTest: 0.22,
+      roughness: 0.16,
+      clearcoat: 0.88,
+      side: THREE.DoubleSide,
+    })
+  );
+  const cutOreoBitGeo = track(new THREE.DodecahedronGeometry(cutBandH * 0.28, 0));
+  cutOreoBitGeo.scale(1.25, 0.72, 0.55);
+  const cutOreoBitMat = track(new THREE.MeshStandardMaterial({ color: '#211917', roughness: 0.84 }));
+  const cutOreoCremeMat = track(new THREE.MeshStandardMaterial({ color: '#FAF6EE', roughness: 0.5 }));
+  const cutSeedGeo = track(new THREE.SphereGeometry(0.015, 8, 6));
+  cutSeedGeo.scale(1.3, 0.8, 0.55);
+  const cutSeedMat = track(
+    new THREE.MeshPhysicalMaterial({ color: '#28150B', roughness: 0.12, clearcoat: 0.92 })
+  );
+
+  const addCutFaceEmbeddedDetails = (
+    faceGroup: THREE.Group,
+    faceWidth: number,
+    coatSides: { left?: boolean; right?: boolean }
+  ) => {
+    const leftPad = coatSides.left ? faceWidth * 0.08 : faceWidth * 0.04;
+    const rightPad = coatSides.right ? faceWidth * 0.08 : faceWidth * 0.04;
+    const xMin = -faceWidth / 2 + leftPad;
+    const xMax = faceWidth / 2 - rightPad;
+    const spanW = Math.max(0.1, xMax - xMin);
+
+    for (const band of cutBandSpecs) {
+      if (band.optId === 'crema_frutillas') {
+        const count = Math.max(2, Math.round(spanW * 4.2));
+        for (let k = 0; k < count; k++) {
+          const rx = xMin + ((k + 0.5) / count) * spanW;
+          const berry = new THREE.Group();
+          const back = new THREE.Mesh(cutHalfBerryGeos.backGeo, cutBerrySkinMat);
+          berry.add(back);
+          const slice = new THREE.Mesh(cutHalfBerryGeos.cutFaceGeo, cutBerrySliceMat);
+          slice.position.y = -0.001;
+          slice.userData.skipAO = true;
+          berry.add(slice);
+
+          const scale = Math.min(0.52, (cutBandH / 0.16) * 0.48);
+          berry.scale.setScalar(scale);
+          // Semihundidas al ras del relleno como cortadas por el cuchillo
+          berry.position.set(rx, band.localY + ((k % 2) - 0.5) * cutBandH * 0.16, 0.008);
+          berry.rotation.set(Math.PI * 0.5, k * 1.15, (k % 2 === 0 ? 1 : -1) * 0.42);
+          faceGroup.add(berry);
+        }
+      } else if (band.optId === 'crema_oreo') {
+        const count = Math.max(3, Math.round(spanW * 6.5));
+        for (let k = 0; k < count; k++) {
+          const rx = xMin + ((k + 0.5) / count) * spanW;
+          const bit = new THREE.Mesh(cutOreoBitGeo, k % 4 === 0 ? cutOreoCremeMat : cutOreoBitMat);
+          bit.position.set(rx, band.localY + ((k % 2) - 0.5) * cutBandH * 0.2, 0.012);
+          bit.rotation.set(k * 0.5, k * 0.9, k * 0.7);
+          faceGroup.add(bit);
+        }
+      } else if (band.optId === 'mousse_maracuya') {
+        const count = Math.max(4, Math.round(spanW * 8));
+        for (let k = 0; k < count; k++) {
+          const rx = xMin + ((k + 0.4) / count) * spanW;
+          const seed = new THREE.Mesh(cutSeedGeo, cutSeedMat);
+          seed.position.set(rx, band.localY + ((k % 3) - 1) * cutBandH * 0.18, 0.013);
+          seed.rotation.z = k * 0.8;
+          faceGroup.add(seed);
+        }
+      }
+    }
+  };
+
+  // Dirección calculada antes para que exista aunque cutaway se construya bajo demanda
 
   if (shape === 'round') {
-    // Ángulo de la cuña extraída (frente-derecha para que se luzca en vista 3/4)
-    const sliceSpan = Math.PI * 0.36; // ~65°
-    const sliceStart = Math.PI * 0.08; // theta Three.js (0 = +Z, PI/2 = +X)
+    // Ángulo de la porción real extraída (~45°, frente-derecha para lucirse en vista 3/4)
+    const sliceSpan = Math.PI * 0.25;
+    const sliceStart = Math.PI * 0.12; // theta Three.js (0 = +Z, PI/2 = +X)
     const sliceEnd = sliceStart + sliceSpan;
     const mainStart = sliceEnd;
     const mainSpan = Math.PI * 2 - sliceSpan;
@@ -1684,84 +2311,38 @@ export function buildCakeRig(
     mainArcMesh.receiveShadow = true;
     cutawayGroup.add(mainArcMesh);
 
-    // 2 caras de corte internas del cuerpo principal + bandas 3D cremosas en relieve
-    const cutPlaneGeo = track(new THREE.PlaneGeometry(R, H));
-    const topCoatFrac = 28 / 512;
-    const cutInnerH = H * (1 - topCoatFrac);
-    const cutFillingRatio = state.layers === 1 ? 0.22 : 0.17;
-    const cutBandH = cutInnerH * cutFillingRatio;
-    const cutSpongeH = (cutInnerH - cutBandH * state.layers) / spongeCount;
-
-    const cutBandSpecs: Array<{ localY: number; mat: THREE.Material; optId: string }> = [];
-    if (state.layers === 1 && filling1MatForCutaway) {
-      const yFromBottom = cutSpongeH + cutBandH / 2;
-      cutBandSpecs.push({ localY: yFromBottom - H / 2, mat: filling1MatForCutaway, optId: filling1Opt.id });
-    } else if (state.layers === 2 && filling1MatForCutaway && filling2MatForCutaway) {
-      const y1 = cutSpongeH + cutBandH / 2;
-      const y2 = cutSpongeH * 2 + cutBandH * 1.5;
-      cutBandSpecs.push({ localY: y1 - H / 2, mat: filling1MatForCutaway, optId: filling1Opt.id });
-      cutBandSpecs.push({ localY: y2 - H / 2, mat: filling2MatForCutaway, optId: filling2Opt.id });
-    }
-
-    const reliefBandGeo = track(new THREE.CylinderGeometry(cutBandH * 0.46, cutBandH * 0.46, R * 0.91, 12));
-    reliefBandGeo.rotateZ(Math.PI / 2);
-    reliefBandGeo.scale(1, 1, 0.22);
-
-    const cutBerryBitGeo = track(new THREE.SphereGeometry(cutBandH * 0.34, 10, 8));
-    cutBerryBitGeo.scale(1.1, 0.8, 0.35);
-    const cutBerryBitMat = track(
-      new THREE.MeshPhysicalMaterial({ color: '#CC1928', roughness: 0.16, clearcoat: 0.85 })
+    const cutGeoRightCoat = track(
+      createSculptedCutFaceGeometry(R, H, state.layers, { right: true }, false)
     );
-    const cutOreoBitGeo = track(new THREE.BoxGeometry(cutBandH * 0.44, cutBandH * 0.32, 0.018));
-    const cutOreoBitMat = track(new THREE.MeshStandardMaterial({ color: '#211917', roughness: 0.84 }));
+    const cutGeoLeftCoat = track(
+      createSculptedCutFaceGeometry(R, H, state.layers, { left: true }, true)
+    );
 
-    const addCutFace = (parent: THREE.Group, theta: number, pointIncreasingTheta: boolean) => {
+    const addRoundCutFace = (parent: THREE.Group, theta: number, pointIncreasingTheta: boolean) => {
       const faceGroup = new THREE.Group();
       const dirX = Math.sin(theta);
       const dirZ = Math.cos(theta);
       faceGroup.position.set((dirX * R) / 2, H / 2, (dirZ * R) / 2);
+      // Local +Z apunta estrictamente hacia afuera de la cara cortada
       faceGroup.rotation.y = pointIncreasingTheta ? theta + Math.PI / 2 : theta - Math.PI / 2;
 
-      const face = new THREE.Mesh(cutPlaneGeo, cutFaceMat);
-      if (pointIncreasingTheta) {
-        face.scale.x = -1;
-      }
+      const coatSides = pointIncreasingTheta ? { left: true } : { right: true };
+      const face = new THREE.Mesh(
+        pointIncreasingTheta ? cutGeoLeftCoat : cutGeoRightCoat,
+        cutFaceMat
+      );
+      face.castShadow = true;
       face.receiveShadow = true;
       faceGroup.add(face);
 
-      const stripOffsetX = pointIncreasingTheta ? R * 0.025 : -R * 0.025;
-      for (const band of cutBandSpecs) {
-        const strip = new THREE.Mesh(reliefBandGeo, band.mat);
-        strip.position.set(stripOffsetX, band.localY, 0.005);
-        strip.castShadow = true;
-        strip.receiveShadow = true;
-        faceGroup.add(strip);
-
-        if (band.optId === 'crema_frutillas') {
-          for (let k = 0; k < 4; k++) {
-            const bit = new THREE.Mesh(cutBerryBitGeo, cutBerryBitMat);
-            const rx = -R * 0.36 + (k / 3) * (R * 0.68);
-            bit.position.set(rx + stripOffsetX, band.localY + ((k % 2) - 0.5) * cutBandH * 0.22, 0.017);
-            faceGroup.add(bit);
-          }
-        } else if (band.optId === 'crema_oreo') {
-          for (let k = 0; k < 5; k++) {
-            const bit = new THREE.Mesh(cutOreoBitGeo, cutOreoBitMat);
-            const rx = -R * 0.38 + (k / 4) * (R * 0.72);
-            bit.position.set(rx + stripOffsetX, band.localY + ((k % 2) - 0.5) * cutBandH * 0.25, 0.015);
-            bit.rotation.z = k * 0.7;
-            faceGroup.add(bit);
-          }
-        }
-      }
-
+      addCutFaceEmbeddedDetails(faceGroup, R, coatSides);
       parent.add(faceGroup);
     };
 
-    addCutFace(cutawayGroup, sliceStart, true);
-    addCutFace(cutawayGroup, mainStart, false);
+    addRoundCutFace(cutawayGroup, sliceStart, true);
+    addRoundCutFace(cutawayGroup, mainStart, false);
 
-    // PORCIÓN CORTADA (cuña de 65° con sus 2 caras de capas + cobertura exterior)
+    // PORCIÓN CORTADA (cuña de 65° con sus 2 caras de corte 3D + cobertura exterior)
     const sliceArcGeo = track(
       new THREE.CylinderGeometry(R, R, H, 24, 1, false, sliceStart, sliceSpan)
     );
@@ -1771,8 +2352,8 @@ export function buildCakeRig(
     sliceMesh.receiveShadow = true;
     cutSliceGroup.add(sliceMesh);
 
-    addCutFace(cutSliceGroup, sliceStart, false);
-    addCutFace(cutSliceGroup, mainStart, true);
+    addRoundCutFace(cutSliceGroup, sliceStart, false);
+    addRoundCutFace(cutSliceGroup, mainStart, true);
 
     // Distribuir fielmente TODOS los adornos exteriores entre el cuerpo principal y la porción cortada
     let sliceHasRosette = false;
@@ -1855,7 +2436,7 @@ export function buildCakeRig(
     for (let c = 0; c < 14; c++) {
       const th = sliceStart + rand() * sliceSpan;
       const rr = R * (0.3 + rand() * 0.75);
-      const crumb = new THREE.Mesh(crumbGeo, spongeTopMat);
+      const crumb = new THREE.Mesh(crumbGeo, crumbMatForCut);
       crumb.position.set(Math.sin(th) * rr, 0.011, Math.cos(th) * rr);
       crumb.scale.set(0.6 + rand() * 0.9, 0.45 + rand() * 0.4, 0.6 + rand() * 0.9);
       crumb.rotation.set(rand() * 3, rand() * 3, rand() * 3);
@@ -1865,19 +2446,19 @@ export function buildCakeRig(
     // Dirección exacta de la bisectriz de la porción
     cutSliceDir.set(Math.sin(midTheta), 0, Math.cos(midTheta)).normalize();
   } else {
-    // Rectangular: corte transversal frontal que revela las capas a lo ancho + porción frontal deslizada
+    // Rectangular: corte transversal frontal 3D que revela las capas a lo ancho + porción frontal deslizada
     const sliceDepth = D * 0.28;
     const mainDepth = D - sliceDepth;
     const cutZ = D / 2 - sliceDepth;
 
-    const mainBoxGeo = track(new THREE.BoxGeometry(W, H, mainDepth));
+    const mainBoxGeo = track(stripBoxFaces(new THREE.BoxGeometry(W, H, mainDepth), [4]));
     const mainBoxMats = [
-      extSideMat, // +x
-      extSideMat, // -x
-      extTopMat, // +y
-      extTopMat, // -y
-      cutFaceMat, // +z (cara cortada frontal expuesta!)
-      extSideMat, // -z
+      extSideMat, // 0: +x
+      extSideMat, // 1: -x
+      extTopMat, // 2: +y
+      extTopMat, // 3: -y
+      extSideMat, // 4: +z (omitida)
+      extSideMat, // 5: -z
     ];
     const mainBox = new THREE.Mesh(mainBoxGeo, mainBoxMats);
     mainBox.position.set(0, H / 2, -sliceDepth / 2);
@@ -1885,22 +2466,116 @@ export function buildCakeRig(
     mainBox.receiveShadow = true;
     cutawayGroup.add(mainBox);
 
-    // Porción rectangular cortada adelante
+    // Cara de corte frontal 3D del cuerpo principal (cobertura a izquierda y derecha)
+    const bothCrossSec = createCrossSectionTexture(
+      spongeOpt,
+      filling1Opt,
+      filling2Opt,
+      state.layers,
+      frostingHex,
+      { left: true, right: true }
+    );
+    track(bothCrossSec.map);
+    track(bothCrossSec.normalMap);
+    track(bothCrossSec.roughnessMap);
+    const bothCutMat = track(
+      new THREE.MeshStandardMaterial({
+        map: bothCrossSec.map,
+        normalMap: bothCrossSec.normalMap,
+        normalScale: new THREE.Vector2(0.95, 0.95),
+        roughnessMap: bothCrossSec.roughnessMap,
+        roughness: 1.0,
+      })
+    );
+    const mainFrontFaceGroup = new THREE.Group();
+    mainFrontFaceGroup.position.set(0, H / 2, cutZ);
+    const mainFrontGeo = track(
+      createSculptedCutFaceGeometry(W, H, state.layers, { left: true, right: true }, false)
+    );
+    const mainFrontMesh = new THREE.Mesh(mainFrontGeo, bothCutMat);
+    mainFrontMesh.castShadow = true;
+    mainFrontMesh.receiveShadow = true;
+    mainFrontFaceGroup.add(mainFrontMesh);
+    addCutFaceEmbeddedDetails(mainFrontFaceGroup, W, { left: true, right: true });
+    cutawayGroup.add(mainFrontFaceGroup);
+
+    // Porción rectangular cortada adelante (solo tapa, base y frente exterior; los 3 cortes van con malla 3D)
     const sliceW = W * 0.42;
-    const sliceBoxGeo = track(new THREE.BoxGeometry(sliceW, H, sliceDepth));
+    const sliceBoxGeo = track(stripBoxFaces(new THREE.BoxGeometry(sliceW, H, sliceDepth), [0, 1, 5]));
     const sliceBoxMats = [
-      cutFaceMat, // +x
-      cutFaceMat, // -x
-      extTopMat, // +y
-      extTopMat, // -y
-      extSideMat, // +z
-      cutFaceMat, // -z (cara cortada trasera!)
+      extSideMat, // 0: +x (omitida)
+      extSideMat, // 1: -x (omitida)
+      extTopMat, // 2: +y
+      extTopMat, // 3: -y
+      extSideMat, // 4: +z
+      extSideMat, // 5: -z (omitida)
     ];
     const sliceBox = new THREE.Mesh(sliceBoxGeo, sliceBoxMats);
     sliceBox.position.set(0, H / 2, mainDepth / 2);
     sliceBox.castShadow = true;
     sliceBox.receiveShadow = true;
     cutSliceGroup.add(sliceBox);
+
+    // Cara trasera de la porción (-Z, sin cobertura en los bordes izq/der cortados)
+    const noSideCrossSec = createCrossSectionTexture(
+      spongeOpt,
+      filling1Opt,
+      filling2Opt,
+      state.layers,
+      frostingHex,
+      { left: false, right: false }
+    );
+    track(noSideCrossSec.map);
+    track(noSideCrossSec.normalMap);
+    track(noSideCrossSec.roughnessMap);
+    const noSideCutMat = track(
+      new THREE.MeshStandardMaterial({
+        map: noSideCrossSec.map,
+        normalMap: noSideCrossSec.normalMap,
+        normalScale: new THREE.Vector2(0.95, 0.95),
+        roughnessMap: noSideCrossSec.roughnessMap,
+        roughness: 1.0,
+      })
+    );
+    const sliceBackGroup = new THREE.Group();
+    sliceBackGroup.position.set(0, H / 2, cutZ);
+    sliceBackGroup.rotation.y = Math.PI;
+    const sliceBackGeo = track(
+      createSculptedCutFaceGeometry(sliceW, H, state.layers, { left: false, right: false }, false)
+    );
+    const sliceBackMesh = new THREE.Mesh(sliceBackGeo, noSideCutMat);
+    sliceBackMesh.castShadow = true;
+    sliceBackMesh.receiveShadow = true;
+    sliceBackGroup.add(sliceBackMesh);
+    addCutFaceEmbeddedDetails(sliceBackGroup, sliceW, { left: false, right: false });
+    cutSliceGroup.add(sliceBackGroup);
+
+    // Caras laterales derecha (+X) e izquierda (-X) de la porción (cobertura frontal en +Z)
+    const sliceRightGroup = new THREE.Group();
+    sliceRightGroup.position.set(sliceW / 2, H / 2, mainDepth / 2);
+    sliceRightGroup.rotation.y = Math.PI / 2;
+    const sliceRightGeo = track(
+      createSculptedCutFaceGeometry(sliceDepth, H, state.layers, { left: true }, true)
+    );
+    const sliceRightMesh = new THREE.Mesh(sliceRightGeo, cutFaceMat);
+    sliceRightMesh.castShadow = true;
+    sliceRightMesh.receiveShadow = true;
+    sliceRightGroup.add(sliceRightMesh);
+    addCutFaceEmbeddedDetails(sliceRightGroup, sliceDepth, { left: true });
+    cutSliceGroup.add(sliceRightGroup);
+
+    const sliceLeftGroup = new THREE.Group();
+    sliceLeftGroup.position.set(-sliceW / 2, H / 2, mainDepth / 2);
+    sliceLeftGroup.rotation.y = -Math.PI / 2;
+    const sliceLeftGeo = track(
+      createSculptedCutFaceGeometry(sliceDepth, H, state.layers, { right: true }, false)
+    );
+    const sliceLeftMesh = new THREE.Mesh(sliceLeftGeo, cutFaceMat);
+    sliceLeftMesh.castShadow = true;
+    sliceLeftMesh.receiveShadow = true;
+    sliceLeftGroup.add(sliceLeftMesh);
+    addCutFaceEmbeddedDetails(sliceLeftGroup, sliceDepth, { right: true });
+    cutSliceGroup.add(sliceLeftGroup);
 
     // Distribuir adornos exteriores en las caras no cortadas de la torta rectangular y la porción
     for (const { obj, kind } of exteriorDecorations) {
@@ -1962,7 +2637,7 @@ export function buildCakeRig(
     // Miguitas reales de bizcochuelo delante del corte
     const crumbGeo = track(new THREE.DodecahedronGeometry(0.016, 0));
     for (let c = 0; c < 12; c++) {
-      const crumb = new THREE.Mesh(crumbGeo, spongeTopMat);
+      const crumb = new THREE.Mesh(crumbGeo, crumbMatForCut);
       crumb.position.set((rand() - 0.5) * sliceW * 0.9, 0.011, cutZ + rand() * 0.14);
       crumb.scale.set(0.6 + rand() * 0.9, 0.45 + rand() * 0.4, 0.6 + rand() * 0.9);
       crumb.rotation.set(rand() * 3, rand() * 3, rand() * 3);
@@ -1972,34 +2647,141 @@ export function buildCakeRig(
     cutSliceDir.set(0, 0, 1);
   }
 
+    convertRepeatedMeshesToInstanced(cutawayGroup, track, 3);
+    convertRepeatedMeshesToInstanced(cutSliceGroup, track, 3);
+  };
+
+  if (includeCutaway && includeExterior) {
+    ensureCutaway();
+  }
+
   // ------------------------------------------------------------------
-  // 5. PLAQUITA DE DEDICATORIA 3D SOBRE EL PLATO (SI EL CLIENTE ESCRIBIÓ UNA)
+  // 4B. CAMPANA PASTELERA (ANIMACIÓN DE TAPADO Y REVELADO EN PASO DISEÑO)
   // ------------------------------------------------------------------
-  const cleanDedication = state.dedication.trim();
-  if (cleanDedication.length > 0) {
+  const clocheGroup = new THREE.Group();
+  clocheGroup.name = 'PastryCloche';
+  clocheGroup.visible = false;
+  root.add(clocheGroup);
+
+  const clocheBaseR = shape === 'round' ? R + 0.25 : 1.0;
+  const clocheScaleX = shape === 'round' ? 1 : W / 2 + 0.25;
+  const clocheScaleZ = shape === 'round' ? 1 : D / 2 + 0.25;
+  const clocheWallH = H + 0.2;
+  const clocheApexH = H + 0.64;
+
+  const clocheShellMat = track(
+    new THREE.MeshPhysicalMaterial({
+      color: '#FAF4EA',
+      roughness: 0.22,
+      metalness: 0.03,
+      clearcoat: 0.62,
+      clearcoatRoughness: 0.14,
+      transparent: true,
+      opacity: 1,
+      side: THREE.DoubleSide,
+    })
+  );
+  const clocheGoldMat = track(
+    new THREE.MeshPhysicalMaterial({
+      color: '#D4B06A',
+      roughness: 0.24,
+      metalness: 0.85,
+      clearcoat: 0.4,
+      transparent: true,
+      opacity: 1,
+    })
+  );
+
+  const clocheProfile: THREE.Vector2[] = [
+    new THREE.Vector2(clocheBaseR * 1.04, 0.0),
+    new THREE.Vector2(clocheBaseR * 1.045, 0.024),
+    new THREE.Vector2(clocheBaseR * 1.0, 0.048),
+    new THREE.Vector2(clocheBaseR * 0.99, clocheWallH * 0.65),
+    new THREE.Vector2(clocheBaseR * 0.96, clocheWallH),
+    new THREE.Vector2(clocheBaseR * 0.86, clocheWallH + (clocheApexH - clocheWallH) * 0.42),
+    new THREE.Vector2(clocheBaseR * 0.64, clocheWallH + (clocheApexH - clocheWallH) * 0.76),
+    new THREE.Vector2(clocheBaseR * 0.34, clocheWallH + (clocheApexH - clocheWallH) * 0.95),
+    new THREE.Vector2(0.0, clocheApexH),
+  ];
+  const clocheDomeGeo = track(new THREE.LatheGeometry(clocheProfile, 64));
+  const clocheDomeMesh = new THREE.Mesh(clocheDomeGeo, clocheShellMat);
+  clocheDomeMesh.scale.set(clocheScaleX, 1, clocheScaleZ);
+  clocheDomeMesh.castShadow = true;
+  clocheDomeMesh.receiveShadow = true;
+  clocheGroup.add(clocheDomeMesh);
+
+  const clocheRimGeo = track(new THREE.TorusGeometry(clocheBaseR * 1.005, 0.015, 10, 64));
+  clocheRimGeo.rotateX(Math.PI / 2);
+  const clocheRimMesh = new THREE.Mesh(clocheRimGeo, clocheGoldMat);
+  clocheRimMesh.position.y = 0.045;
+  clocheRimMesh.scale.set(clocheScaleX, 1, clocheScaleZ);
+  clocheGroup.add(clocheRimMesh);
+
+  const knobProfile = [
+    new THREE.Vector2(0.0, 0.0),
+    new THREE.Vector2(0.085, 0.0),
+    new THREE.Vector2(0.072, 0.02),
+    new THREE.Vector2(0.032, 0.038),
+    new THREE.Vector2(0.036, 0.068),
+    new THREE.Vector2(0.072, 0.11),
+    new THREE.Vector2(0.065, 0.155),
+    new THREE.Vector2(0.0, 0.175),
+  ];
+  const knobGeo = track(new THREE.LatheGeometry(knobProfile, 32));
+  const knobMesh = new THREE.Mesh(knobGeo, clocheGoldMat);
+  knobMesh.position.y = clocheApexH - 0.01;
+  knobMesh.castShadow = true;
+  clocheGroup.add(knobMesh);
+
+  // ------------------------------------------------------------------
+  // 5. PLAQUITA DE DEDICATORIA 3D SOBRE EL PLATO (ACTUALIZABLE EN VIVO SIN RECONSTRUIR LA TORTA)
+  // ------------------------------------------------------------------
+  let plaqueGroupRef: THREE.Group | null = null;
+  let plaqueDisposables: Array<{ dispose: () => void }> = [];
+
+  const updateDedication = (dedicationText: string) => {
+    const wasVisible = plaqueGroupRef ? plaqueGroupRef.visible : true;
+    if (plaqueGroupRef) {
+      standGroup.remove(plaqueGroupRef);
+      plaqueGroupRef = null;
+    }
+    for (const item of plaqueDisposables) {
+      item.dispose();
+    }
+    plaqueDisposables = [];
+
+    const clean = dedicationText.trim();
+    if (clean.length === 0) return;
+
+    const pTrack = <T extends { dispose: () => void }>(item: T): T => {
+      if ((item as { userData?: { cached?: boolean } }).userData?.cached) return item;
+      plaqueDisposables.push(item);
+      return item;
+    };
+
     const isDarkStyle = state.design === 'choco_ganache' || state.hasChocolateDrip;
-    const plaqueTex = track(createDedicationPlaqueTexture(cleanDedication, isDarkStyle));
+    const plaqueTex = pTrack(createDedicationPlaqueTexture(clean, isDarkStyle));
     const plaqueW = Math.min(0.84, Math.max(0.54, (shape === 'round' ? R : W * 0.5) * 0.72));
     const plaqueH = plaqueW * 0.375;
 
-    const plaqueBaseGeo = track(
+    const plaqueBaseGeo = pTrack(
       createSlabGeometry('rectangular', 1, plaqueW, plaqueH, 0.022, 0.005)
     );
-    const plaqueBaseMat = track(
+    const plaqueBaseMat = pTrack(
       new THREE.MeshPhysicalMaterial({
         color: isDarkStyle ? '#31150B' : '#F8EFE2',
         roughness: isDarkStyle ? 0.22 : 0.34,
         clearcoat: isDarkStyle ? 0.8 : 0.4,
       })
     );
-    const plaqueFaceMat = track(
+    const plaqueFaceMat = pTrack(
       new THREE.MeshPhysicalMaterial({
         map: plaqueTex,
         roughness: 0.24,
         clearcoat: 0.55,
       })
     );
-    const plaqueFaceGeo = track(new THREE.PlaneGeometry(plaqueW - 0.012, plaqueH - 0.012));
+    const plaqueFaceGeo = pTrack(new THREE.PlaneGeometry(plaqueW - 0.012, plaqueH - 0.012));
     plaqueFaceGeo.rotateX(-Math.PI / 2);
 
     const plaqueGroup = new THREE.Group();
@@ -2012,7 +2794,6 @@ export function buildCakeRig(
     faceMesh.position.y = 0.012;
     plaqueGroup.add(faceMesh);
 
-    // Ubicar la plaquita inclinada adelante-izquierda sobre el borde del plato (no estorba la porción cortada)
     if (shape === 'round') {
       const th = -Math.PI * 0.16;
       const dist = R + 0.19;
@@ -2022,25 +2803,42 @@ export function buildCakeRig(
       plaqueGroup.position.set(-W * 0.28, 0.078, D / 2 + 0.18);
       plaqueGroup.rotation.set(0.95, -0.18, 0);
     }
+    plaqueGroup.visible = wasVisible;
     standGroup.add(plaqueGroup);
-  }
+    plaqueGroupRef = plaqueGroup;
+  };
 
-  return {
+  updateDedication(state.dedication);
+
+  const rig: CakeRig = {
     root,
     cakeBody,
+    blankGroup,
     interiorGroup,
     exteriorGroup,
+    clocheGroup,
+    clocheMaterials: [clocheShellMat, clocheGoldMat],
     cutawayGroup,
     cutSliceGroup,
     cutSliceDir,
     standGroup,
+    standDoilyMesh,
+    get plaqueGroup() {
+      return plaqueGroupRef;
+    },
     tiers,
     cakeHeight: H,
     cakeRadiusOrHalfWidth: shape === 'round' ? R : Math.max(W, D) / 2,
+    ensureCutaway,
+    updateDedication,
     dispose: () => {
       for (const item of disposables) {
         item.dispose();
       }
+      for (const item of plaqueDisposables) {
+        item.dispose();
+      }
     },
   };
+  return rig;
 }

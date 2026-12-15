@@ -18,7 +18,11 @@ export async function exportCakeForNativeAR(
   state: CakeConfigState,
   customImageElement: HTMLImageElement | null
 ): Promise<ARExportResult> {
-  const rig = buildCakeRig(state, customImageElement);
+  const rig = buildCakeRig(state, customImageElement, {
+    includeCutaway: false,
+    includeInterior: false,
+    includeExterior: true,
+  });
 
   // En AR nativo queremos la torta cerrada con su diseño exterior completo y plato
   rig.interiorGroup.visible = false;

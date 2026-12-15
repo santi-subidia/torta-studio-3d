@@ -125,3 +125,52 @@ export function createBakeryStudioEnvMap(renderer: THREE.WebGLRenderer): THREE.W
 
   return envRT;
 }
+
+/**
+ * Textura suave de ventana soleada con sombras difusas de hojas para proyectar con SpotLight (gobo natural)
+ */
+export function createWindowGoboTexture(): THREE.CanvasTexture {
+  const size = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+
+  ctx.fillStyle = '#181410';
+  ctx.fillRect(0, 0, size, size);
+
+  ctx.save();
+  ctx.filter = 'blur(8px)';
+
+  // Cuadrícula cálida de ventana luminosa
+  const grad = ctx.createRadialGradient(size * 0.5, size * 0.48, 18, size * 0.5, size * 0.5, size * 0.48);
+  grad.addColorStop(0, '#FFFFFF');
+  grad.addColorStop(0.65, '#E8DCC8');
+  grad.addColorStop(1, '#181410');
+  ctx.fillStyle = grad;
+  ctx.fillRect(28, 28, size - 56, size - 56);
+
+  // Travesaños suaves del marco de ventana
+  ctx.fillStyle = '#2B221A';
+  ctx.fillRect(size * 0.48, 18, 12, size - 36);
+  ctx.fillRect(18, size * 0.46, size - 36, 12);
+
+  // Siluetas difusas de ramitas/hojas proyectando luz moteada de tarde
+  ctx.fillStyle = 'rgba(24, 18, 14, 0.58)';
+  const leaves: Array<[number, number, number, number, number]> = [
+    [68, 72, 26, 11, 0.5],
+    [94, 96, 22, 10, 0.9],
+    [180, 165, 28, 12, -0.4],
+    [156, 188, 22, 9, -0.8],
+  ];
+  for (const [lx, ly, rx, ry, rot] of leaves) {
+    ctx.beginPath();
+    ctx.ellipse(lx, ly, rx, ry, rot, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}

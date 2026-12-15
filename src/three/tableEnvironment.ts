@@ -33,6 +33,58 @@ function createRadialShadowTexture(): THREE.CanvasTexture {
   return tex;
 }
 
+function createLatteArtTexture(): THREE.CanvasTexture {
+  const [canvas, ctx] = makeCanvas(256, 256);
+  const rad = ctx.createRadialGradient(128, 128, 14, 128, 128, 126);
+  rad.addColorStop(0, '#9E6236');
+  rad.addColorStop(0.72, '#854D26');
+  rad.addColorStop(1, '#66381A');
+  ctx.fillStyle = rad;
+  ctx.fillRect(0, 0, 256, 256);
+
+  // Espuma cremosa en forma de corazón/tulipán de latte art
+  ctx.fillStyle = '#F7EFE2';
+  for (let i = 0; i < 3; i++) {
+    const y = 104 + i * 24;
+    const rx = 44 - i * 10;
+    const ry = 20 - i * 3;
+    ctx.beginPath();
+    ctx.ellipse(128, y, rx, ry, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  // Tallo vertical suave de crema
+  ctx.strokeStyle = '#F7EFE2';
+  ctx.lineWidth = 6;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(128, 74);
+  ctx.lineTo(128, 178);
+  ctx.stroke();
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+function createStudioWallTexture(): THREE.CanvasTexture {
+  const [canvas, ctx] = makeCanvas(512, 512);
+  const rand = mulberry32(419);
+  const grad = ctx.createLinearGradient(0, 0, 0, 512);
+  grad.addColorStop(0, '#EBE3D7');
+  grad.addColorStop(0.55, '#F5EFE6');
+  grad.addColorStop(1, '#EADFD1');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, 512, 512);
+
+  for (let i = 0; i < 1600; i++) {
+    ctx.fillStyle = rand() > 0.5 ? 'rgba(255,255,255,0.035)' : 'rgba(130,108,86,0.028)';
+    ctx.fillRect(rand() * 512, rand() * 512, 2 + rand() * 5, 2 + rand() * 5);
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
 function createTableSurfaceTextures(style: TableStyleId): {
   map: THREE.CanvasTexture;
   bumpMap: THREE.CanvasTexture;
@@ -245,6 +297,23 @@ export function buildTableStage(initialStyle: TableStyleId = 'wood'): TableStage
   tableMesh.receiveShadow = true;
   group.add(tableMesh);
 
+  // Ciclorama curvo de yeso cálido detrás de la mesa (recibe luz y sombra de ventana)
+  const wallTex = track(createStudioWallTexture());
+  const wallMat = track(
+    new THREE.MeshStandardMaterial({
+      map: wallTex,
+      roughness: 0.92,
+      metalness: 0.0,
+      side: THREE.BackSide,
+    })
+  );
+  const wallGeo = track(new THREE.CylinderGeometry(11.2, 11.2, 10.5, 64, 1, true));
+  const wallMesh = new THREE.Mesh(wallGeo, wallMat);
+  wallMesh.position.y = tableY + 4.4;
+  wallMesh.receiveShadow = true;
+  wallMesh.userData.skipAO = true;
+  group.add(wallMesh);
+
   // Sombra de contacto fija debajo del pie de torta para "asentarla" con peso real
   const shadowTex = track(createRadialShadowTexture());
   const contactShadowMat = track(
@@ -381,28 +450,72 @@ export function buildTableStage(initialStyle: TableStyleId = 'wood'): TableStage
   dRim.position.y = 0.1;
   dessertSetGroup.add(dRim);
 
-  // Tenedor pastelero metálico (15 cm = 1.5 unidades) apoyado al costado del plato
+  // Servilleta de lino natural doblada apoyada sobre el plato de postre + tenedor encima (todo dentro del encuadre)
+  const linenTex = createTableSurfaceTextures('linen');
+  track(linenTex.map);
+  track(linenTex.bumpMap);
+  const napkinMat = track(
+    new THREE.MeshPhysicalMaterial({
+      map: linenTex.map,
+      bumpMap: linenTex.bumpMap,
+      bumpScale: 0.012,
+      color: '#F5EFE4',
+      roughness: 0.92,
+      sheen: 0.35,
+      sheenColor: new THREE.Color('#FFFBF5'),
+    })
+  );
+  const napW = 0.54;
+  const napD = 0.92;
+  const napShape = new THREE.Shape();
+  napShape.moveTo(-napW / 2 + 0.04, -napD / 2);
+  napShape.lineTo(napW / 2 - 0.04, -napD / 2);
+  napShape.quadraticCurveTo(napW / 2, -napD / 2, napW / 2, -napD / 2 + 0.04);
+  napShape.lineTo(napW / 2, napD / 2 - 0.04);
+  napShape.quadraticCurveTo(napW / 2, napD / 2, napW / 2 - 0.04, napD / 2);
+  napShape.lineTo(-napW / 2 + 0.04, napD / 2);
+  napShape.quadraticCurveTo(-napW / 2, napD / 2, -napW / 2, napD / 2 - 0.04);
+  napShape.lineTo(-napW / 2, -napD / 2 + 0.04);
+  napShape.quadraticCurveTo(-napW / 2, -napD / 2, -napW / 2 + 0.04, -napD / 2);
+  const napGeo = track(
+    new THREE.ExtrudeGeometry(napShape, {
+      depth: 0.024,
+      bevelEnabled: true,
+      bevelThickness: 0.01,
+      bevelSize: 0.01,
+      bevelSegments: 2,
+    })
+  );
+  napGeo.rotateX(-Math.PI / 2);
+  const napkin = new THREE.Mesh(napGeo, napkinMat);
+  napkin.position.set(0.24, 0.036, 0.04);
+  napkin.rotation.set(0.03, -0.22, -0.04);
+  napkin.castShadow = true;
+  napkin.receiveShadow = true;
+  dessertSetGroup.add(napkin);
+
+  // Tenedor pastelero metálico (14 cm) apoyado con naturalidad sobre la servilleta
   const forkGroup = new THREE.Group();
-  const handleGeo = track(new THREE.BoxGeometry(0.07, 0.022, 0.95));
+  const handleGeo = track(new THREE.BoxGeometry(0.065, 0.018, 0.82));
   const handle = new THREE.Mesh(handleGeo, silverMat);
-  handle.position.set(0, 0.025, 0.25);
+  handle.position.set(0, 0.025, 0.22);
   handle.castShadow = true;
   forkGroup.add(handle);
 
-  const neckGeo = track(new THREE.BoxGeometry(0.16, 0.02, 0.16));
+  const neckGeo = track(new THREE.BoxGeometry(0.145, 0.018, 0.14));
   const neck = new THREE.Mesh(neckGeo, silverMat);
-  neck.position.set(0, 0.025, -0.26);
+  neck.position.set(0, 0.025, -0.24);
   forkGroup.add(neck);
 
-  const tineGeo = track(new THREE.BoxGeometry(0.022, 0.016, 0.34));
+  const tineGeo = track(new THREE.BoxGeometry(0.02, 0.014, 0.3));
   for (let t = -1; t <= 1; t++) {
     const tine = new THREE.Mesh(tineGeo, silverMat);
-    tine.position.set(t * 0.055, 0.028, -0.48);
+    tine.position.set(t * 0.05, 0.028, -0.44);
     tine.castShadow = true;
     forkGroup.add(tine);
   }
-  forkGroup.position.set(1.12, 0, 0.05);
-  forkGroup.rotation.y = -0.08;
+  forkGroup.position.set(0.25, 0.052, 0.05);
+  forkGroup.rotation.set(0.03, -0.24, -0.04);
   dessertSetGroup.add(forkGroup);
 
   const plateShadow = new THREE.Mesh(track(new THREE.PlaneGeometry(2.15, 2.15)), contactShadowMat);
@@ -413,35 +526,70 @@ export function buildTableStage(initialStyle: TableStyleId = 'wood'): TableStage
   dessertSetGroup.position.y = tableY;
   propsGroup.add(dessertSetGroup);
 
-  // C) Taza de cerámica de café/té (Ø 8.5 cm, alto 8.5 cm = 0.85 unidades) en el otro costado
+  // C) Taza hueca real de cerámica con platito y latte art en espuma
   const mugGroup = new THREE.Group();
-  const mugGeo = track(new THREE.CylinderGeometry(0.41, 0.36, 0.84, 32));
-  const mug = new THREE.Mesh(mugGeo, propCeramicMat);
-  mug.position.y = 0.42;
-  mug.castShadow = true;
-  mug.receiveShadow = true;
-  mugGroup.add(mug);
+  const saucerProfile = [
+    new THREE.Vector2(0.0, 0.0),
+    new THREE.Vector2(0.36, 0.0),
+    new THREE.Vector2(0.58, 0.06),
+    new THREE.Vector2(0.61, 0.078),
+    new THREE.Vector2(0.59, 0.088),
+    new THREE.Vector2(0.34, 0.028),
+    new THREE.Vector2(0.0, 0.024),
+  ];
+  const saucerGeo = track(new THREE.LatheGeometry(saucerProfile, 40));
+  const saucer = new THREE.Mesh(saucerGeo, propCeramicMat);
+  saucer.castShadow = true;
+  saucer.receiveShadow = true;
+  mugGroup.add(saucer);
 
+  const cupProfile = [
+    new THREE.Vector2(0.0, 0.025),
+    new THREE.Vector2(0.26, 0.028),
+    new THREE.Vector2(0.36, 0.24),
+    new THREE.Vector2(0.41, 0.58),
+    new THREE.Vector2(0.42, 0.78),
+    new THREE.Vector2(0.4, 0.81),
+    new THREE.Vector2(0.37, 0.78),
+    new THREE.Vector2(0.34, 0.52),
+    new THREE.Vector2(0.25, 0.16),
+    new THREE.Vector2(0.0, 0.12),
+  ];
+  const cupGeo = track(new THREE.LatheGeometry(cupProfile, 40));
+  const cup = new THREE.Mesh(cupGeo, propCeramicMat);
+  cup.castShadow = true;
+  cup.receiveShadow = true;
+  mugGroup.add(cup);
+
+  const latteTex = track(createLatteArtTexture());
   const coffeeMat = track(
-    new THREE.MeshPhysicalMaterial({ color: '#381F12', roughness: 0.12, clearcoat: 0.9 })
+    new THREE.MeshPhysicalMaterial({
+      map: latteTex,
+      roughness: 0.24,
+      clearcoat: 0.55,
+      clearcoatRoughness: 0.18,
+    })
   );
-  const coffeeGeo = track(new THREE.CylinderGeometry(0.37, 0.37, 0.02, 24));
+  const coffeeGeo = track(new THREE.CircleGeometry(0.35, 32));
+  coffeeGeo.rotateX(-Math.PI / 2);
   const coffee = new THREE.Mesh(coffeeGeo, coffeeMat);
-  coffee.position.y = 0.78;
+  coffee.position.y = 0.68;
   mugGroup.add(coffee);
 
-  const earGeo = track(new THREE.TorusGeometry(0.21, 0.042, 10, 20, Math.PI));
+  const earGeo = track(new THREE.TorusGeometry(0.19, 0.038, 10, 22, Math.PI));
   const ear = new THREE.Mesh(earGeo, propCeramicMat);
-  ear.position.set(0.38, 0.44, 0);
+  ear.position.set(0.39, 0.45, 0);
   ear.rotation.z = -Math.PI / 2;
+  ear.castShadow = true;
   mugGroup.add(ear);
 
-  const mugShadow = new THREE.Mesh(track(new THREE.PlaneGeometry(1.15, 1.15)), contactShadowMat);
+  const mugShadow = new THREE.Mesh(track(new THREE.PlaneGeometry(1.45, 1.45)), contactShadowMat);
   mugShadow.rotation.x = -Math.PI / 2;
   mugShadow.position.y = 0.004;
   mugShadow.userData.skipAO = true;
   mugGroup.add(mugShadow);
   mugGroup.position.y = tableY;
+  mugGroup.rotation.y = 0.28;
   propsGroup.add(mugGroup);
 
   const updateLayout = (cakeFootprintRadius: number, showProps: boolean) => {
@@ -451,12 +599,12 @@ export function buildTableStage(initialStyle: TableStyleId = 'wood'): TableStage
 
     propsGroup.visible = showProps;
     // Posicionar los objetos de escala real cerca pero sin colisionar, bien encuadrados en cámara 3/4
-    const clearDist = cakeFootprintRadius + 0.56;
-    gobletGroup.position.set(-clearDist - 0.28, tableY, -clearDist * 0.38);
+    const clearDist = cakeFootprintRadius + 0.54;
+    gobletGroup.position.set(-clearDist - 0.25, tableY, -clearDist * 0.4);
     gobletGroup.scale.setScalar(0.86);
-    mugGroup.position.set(-clearDist - 0.24, tableY, clearDist * 0.48);
-    dessertSetGroup.position.set(clearDist + 0.48, tableY, clearDist * 0.26);
-    dessertSetGroup.rotation.y = -0.45;
+    mugGroup.position.set(-clearDist - 0.24, tableY, clearDist * 0.46);
+    dessertSetGroup.position.set(clearDist + 0.34, tableY, clearDist * 0.14);
+    dessertSetGroup.rotation.y = -0.35;
   };
 
   const setTableStyle = (style: TableStyleId) => {
