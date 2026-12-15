@@ -8,11 +8,21 @@ import {
 } from '../config/cakeConfig';
 import { buildRealisticFillingLayer } from './buildFillings';
 import {
+  cloneBakeryModel,
+  createChocolateCurlGeometry,
+  createCurvedButterflyWingGeometry,
+  createMintLeafGeometry,
+  createSculptedHalfStrawberryGeometries,
+  createSculptedWholeStrawberryGeometry,
+  createStrawberryCalyxGeometry,
+} from './bakeryAssets';
+import {
+  createButtercreamTextureBundle,
   createButterflySpatulaSideTexture,
   createButterflyWingTexture,
   createCrossSectionTexture,
+  createDedicationPlaqueTexture,
   createEdibleSheetTexture,
-  createFillingTextureBundle,
   createGanacheSideTexture,
   createLaceDoilyTexture,
   createSpongeTextureBundle,
@@ -385,6 +395,209 @@ function createCurvedShavingGeometry(): THREE.BufferGeometry {
   return geo;
 }
 
+function sampleDripLength(phase: number, cakeHeight: number): number {
+  const p1 = Math.pow(0.5 + 0.5 * Math.sin(phase * 15 + 0.4), 3.2);
+  const p2 = Math.pow(0.5 + 0.5 * Math.sin(phase * 23 - 1.1), 4.0);
+  const p3 = Math.pow(0.5 + 0.5 * Math.cos(phase * 9 + 2.0), 2.2);
+  const baseScallop = 0.045 + 0.025 * Math.sin(phase * 15 + 0.4);
+  const drop = (p1 * 0.42 + p2 * 0.32 + p3 * 0.16) * cakeHeight * 0.62;
+  return Math.min(cakeHeight * 0.78, baseScallop + drop);
+}
+
+/**
+ * Genera una malla continua orgánica de drip de chocolate (tapa superior con borde redondeado + cortina continua de gotas viscosas).
+ * Soporta torta redonda completa o porción/arco en cutaway (convención theta de CylinderGeometry: x=sin, z=cos).
+ */
+function createRoundChocolateDripGeometry(
+  radius: number,
+  cakeHeight: number,
+  arcStart = 0,
+  arcSpan = Math.PI * 2
+): THREE.BufferGeometry {
+  const isFull = arcSpan >= Math.PI * 1.999;
+  const radialSegs = Math.max(36, Math.round(144 * (arcSpan / (Math.PI * 2))));
+  const ySegs = 12;
+  const topY = cakeHeight + 0.02;
+
+  const positions: number[] = [];
+  const indices: number[] = [];
+
+  // 1. Tapa superior del ganache (centro en y = topY + anillo en borde interior)
+  const centerIdx = 0;
+  positions.push(0, topY, 0);
+
+  const ringStart = 1;
+  const innerRimR = Math.max(0.05, radius - 0.015);
+  for (let s = 0; s <= radialSegs; s++) {
+    const t = s / radialSegs;
+    const th = arcStart + t * arcSpan;
+    positions.push(Math.sin(th) * innerRimR, topY, Math.cos(th) * innerRimR);
+  }
+  for (let s = 0; s < radialSegs; s++) {
+    indices.push(centerIdx, ringStart + s, ringStart + s + 1);
+  }
+
+  // 2. Cortina continua con borde redondeado y gotas viscosas abultadas en la punta
+  const curtainStart = positions.length / 3;
+  const stride = radialSegs + 1;
+
+  for (let iy = 0; iy <= ySegs; iy++) {
+    const v = iy / ySegs; // 0 = borde superior, 1 = punta inferior de la gota
+    for (let s = 0; s <= radialSegs; s++) {
+      const t = s / radialSegs;
+      const th = arcStart + t * arcSpan;
+      const dropLen = sampleDripLength(th, cakeHeight);
+
+      // Perfil radial viscoso: sube un poco al desbordar y engrosa sutilmente la gota en la punta
+      let rOffset = 0;
+      if (v === 0) {
+        rOffset = -0.015;
+      } else if (v < 0.2) {
+        const k = v / 0.2;
+        rOffset = -0.015 + Math.sin(k * Math.PI * 0.5) * 0.038;
+      } else if (v < 0.85) {
+        rOffset = 0.02;
+      } else {
+        const k = (v - 0.85) / 0.15;
+        const dropBulge = dropLen > 0.14 ? Math.sin(k * Math.PI) * 0.012 : 0;
+        rOffset = 0.02 * (1 - k * 0.88) + dropBulge;
+      }
+
+      const r = radius + rOffset;
+      const y = topY - Math.pow(v, 0.92) * (dropLen + 0.02);
+      positions.push(Math.sin(th) * r, y, Math.cos(th) * r);
+    }
+  }
+
+  for (let iy = 0; iy < ySegs; iy++) {
+    const rowA = curtainStart + iy * stride;
+    const rowB = curtainStart + (iy + 1) * stride;
+    for (let s = 0; s < radialSegs; s++) {
+      const a = rowA + s;
+      const b = rowA + s + 1;
+      const c = rowB + s;
+      const d = rowB + s + 1;
+      indices.push(a, c, b);
+      indices.push(b, c, d);
+    }
+  }
+
+  // Si es arco parcial (cutaway), cerrar el borde si hace falta; no es necesario ya que el corte es plano
+  void isFull;
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/**
+ * Genera malla continua orgánica de drip de chocolate para tortas rectangulares (entera o recortada en cutaway).
+ */
+function createRectChocolateDripGeometry(
+  width: number,
+  depth: number,
+  cakeHeight: number,
+  cutMask: { front?: boolean; back?: boolean; left?: boolean; right?: boolean } = {}
+): THREE.BufferGeometry {
+  const perimCount = 152;
+  const ySegs = 12;
+  const topY = cakeHeight + 0.02;
+  const hw = width / 2;
+  const hd = depth / 2;
+  const cornerR = Math.min(width, depth) * 0.12;
+
+  // Muestrear puntos ordenados CCW alrededor del rectángulo redondeado
+  const pts: Array<{ x: number; z: number; nx: number; nz: number; isCut: boolean }> = [];
+  const rawPts = samplePerimeter('rectangular', 1, width, depth, perimCount, 0);
+  for (const p of rawPts) {
+    // Suavizar esquinas al radio del slab
+    let x = p.x;
+    let z = p.z;
+    const innerW = hw - cornerR;
+    const innerD = hd - cornerR;
+    const dx = Math.max(0, Math.abs(x) - innerW);
+    const dz = Math.max(0, Math.abs(z) - innerD);
+    if (dx > 0 && dz > 0) {
+      const dist = Math.hypot(dx, dz);
+      if (dist > cornerR) {
+        const s = cornerR / dist;
+        x = Math.sign(x) * (innerW + dx * s);
+        z = Math.sign(z) * (innerD + dz * s);
+      }
+    }
+    const isCut =
+      (cutMask.front && z > hd - 0.02) ||
+      (cutMask.back && z < -hd + 0.02) ||
+      (cutMask.right && x > hw - 0.02) ||
+      (cutMask.left && x < -hw + 0.02);
+    pts.push({ x, z, nx: p.nx, nz: p.nz, isCut: Boolean(isCut) });
+  }
+
+  const positions: number[] = [];
+  const indices: number[] = [];
+
+  positions.push(0, topY, 0);
+  const ringStart = 1;
+  for (let i = 0; i <= pts.length; i++) {
+    const p = pts[i % pts.length];
+    positions.push(p.x * 0.985, topY, p.z * 0.985);
+  }
+  for (let i = 0; i < pts.length; i++) {
+    indices.push(0, ringStart + i, ringStart + i + 1);
+  }
+
+  const curtainStart = positions.length / 3;
+  const stride = pts.length + 1;
+
+  for (let iy = 0; iy <= ySegs; iy++) {
+    const v = iy / ySegs;
+    for (let i = 0; i <= pts.length; i++) {
+      const p = pts[i % pts.length];
+      const phase = (i / pts.length) * Math.PI * 2;
+      const dropLen = p.isCut ? 0.008 : sampleDripLength(phase, cakeHeight);
+
+      let nOff = 0;
+      if (p.isCut) {
+        nOff = 0.002;
+      } else if (v === 0) {
+        nOff = -0.01;
+      } else if (v < 0.2) {
+        nOff = -0.01 + Math.sin((v / 0.2) * Math.PI * 0.5) * 0.032;
+      } else if (v < 0.85) {
+        nOff = 0.018;
+      } else {
+        const k = (v - 0.85) / 0.15;
+        const bulge = dropLen > 0.14 ? Math.sin(k * Math.PI) * 0.011 : 0;
+        nOff = 0.018 * (1 - k * 0.88) + bulge;
+      }
+
+      const y = topY - Math.pow(v, 0.92) * (dropLen + 0.02);
+      positions.push(p.x + p.nx * nOff, y, p.z + p.nz * nOff);
+    }
+  }
+
+  for (let iy = 0; iy < ySegs; iy++) {
+    const rowA = curtainStart + iy * stride;
+    const rowB = curtainStart + (iy + 1) * stride;
+    for (let i = 0; i < pts.length; i++) {
+      const a = rowA + i;
+      const b = rowA + i + 1;
+      const c = rowB + i;
+      const d = rowB + i + 1;
+      indices.push(a, c, b);
+      indices.push(b, c, d);
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  return geo;
+}
+
 function getExteriorPrimaryFrostingColor(state: CakeConfigState): string {
   switch (state.design) {
     case 'choco_ganache':
@@ -487,6 +700,7 @@ export function buildCakeRig(
       const doily = new THREE.Mesh(doilyGeo, doilyMat);
       doily.position.y = 0.004;
       doily.receiveShadow = true;
+      doily.userData.skipAO = true;
       standGroup.add(doily);
     }
   } else {
@@ -519,24 +733,27 @@ export function buildCakeRig(
 
   const spongeTexBundle = createSpongeTextureBundle(spongeOpt);
   track(spongeTexBundle.crumbMap);
-  track(spongeTexBundle.crumbBump);
+  track(spongeTexBundle.crumbNormal);
+  track(spongeTexBundle.crumbRoughness);
   track(spongeTexBundle.crustMap);
+  track(spongeTexBundle.crustNormal);
 
   const spongeSideMat = track(
     new THREE.MeshStandardMaterial({
       map: spongeTexBundle.crumbMap,
-      bumpMap: spongeTexBundle.crumbBump,
-      bumpScale: 0.045,
-      roughness: 0.92,
+      normalMap: spongeTexBundle.crumbNormal,
+      normalScale: new THREE.Vector2(1.0, 1.0),
+      roughnessMap: spongeTexBundle.crumbRoughness,
+      roughness: 1.0,
       metalness: 0.0,
     })
   );
   const spongeTopMat = track(
     new THREE.MeshStandardMaterial({
       map: spongeTexBundle.crustMap,
-      bumpMap: spongeTexBundle.crumbBump,
-      bumpScale: 0.035,
-      roughness: 0.88,
+      normalMap: spongeTexBundle.crustNormal,
+      normalScale: new THREE.Vector2(0.85, 0.85),
+      roughness: 0.9,
       metalness: 0.0,
     })
   );
@@ -632,39 +849,56 @@ export function buildCakeRig(
   const shellGeo = track(createSlabGeometry(shape, R, W, D, H, 0.02));
   const rand = mulberry32(state.guests * 31 + state.design.length * 97);
 
-  // Guardamos los materiales de pared/tapa exterior para reutilizarlos en la vista "Porción cortada"
+  // Guardamos los materiales de pared/tapa exterior y los adornos discretos para reutilizarlos en "Porción cortada"
   let extSideMat: THREE.Material;
   let extTopMat: THREE.Material;
+  const exteriorDecorations: Array<{
+    obj: THREE.Object3D;
+    kind: 'wide' | 'fine';
+  }> = [];
+  const addExteriorDeco = (obj: THREE.Object3D, kind: 'wide' | 'fine' = 'fine') => {
+    exteriorGroup.add(obj);
+    exteriorDecorations.push({ obj, kind });
+  };
+
+  let dripMatForCutaway: THREE.MeshPhysicalMaterial | null = null;
+  let sheetMatForCutaway: THREE.MeshStandardMaterial | null = null;
+  let sheetFrameMatForCutaway: THREE.MeshStandardMaterial | null = null;
+  let sliceRosetteTemplate: { geo: THREE.BufferGeometry; mat: THREE.Material } | null = null;
+  let slicePeachTemplate: { geo: THREE.BufferGeometry; mat: THREE.Material } | null = null;
 
   if (state.design === 'choco_ganache') {
-    const { map: sideMap, bumpMap: sideBump } = createGanacheSideTexture();
+    const { map: sideMap, normalMap: sideNormal, roughnessMap: sideRoughness } =
+      createGanacheSideTexture();
     track(sideMap);
-    track(sideBump);
+    track(sideNormal);
+    track(sideRoughness);
 
     const ganacheTopMat = track(
       new THREE.MeshPhysicalMaterial({
         color: '#3B1C10',
-        roughness: 0.28,
-        clearcoat: 0.65,
-        clearcoatRoughness: 0.22,
+        roughness: 0.26,
+        clearcoat: 0.68,
+        clearcoatRoughness: 0.2,
       })
     );
     const ganacheSideMat = track(
       new THREE.MeshPhysicalMaterial({
         map: sideMap,
-        bumpMap: sideBump,
-        bumpScale: 0.04,
-        roughness: 0.28,
+        normalMap: sideNormal,
+        normalScale: new THREE.Vector2(0.95, 0.95),
+        roughnessMap: sideRoughness,
+        roughness: 1.0,
         clearcoat: 0.68,
-        clearcoatRoughness: 0.24,
+        clearcoatRoughness: 0.22,
       })
     );
     const rosetteMat = track(
       new THREE.MeshPhysicalMaterial({
         color: '#432013',
-        roughness: 0.25,
+        roughness: 0.24,
         clearcoat: 0.72,
-        clearcoatRoughness: 0.2,
+        clearcoatRoughness: 0.18,
       })
     );
     extSideMat = ganacheSideMat;
@@ -682,6 +916,7 @@ export function buildCakeRig(
     const rosetteCount = Math.max(8, Math.round(shape === 'round' ? R * 10 : (W + D) * 3.8));
     const rosetteRadius = Math.min(0.19, (shape === 'round' ? R : Math.min(W, D) / 2) * 0.21);
     const rosetteGeo = track(createPipedRosetteGeometry(rosetteRadius, rosetteRadius * 0.95));
+    sliceRosetteTemplate = { geo: rosetteGeo, mat: rosetteMat };
     const topPts = samplePerimeter(shape, R, W, D, rosetteCount, rosetteRadius * 0.92);
 
     for (const pt of topPts) {
@@ -691,7 +926,8 @@ export function buildCakeRig(
       mesh.scale.setScalar(0.92 + rand() * 0.16);
       mesh.castShadow = true;
       mesh.receiveShadow = true;
-      exteriorGroup.add(mesh);
+      mesh.userData.isRosette = true;
+      addExteriorDeco(mesh, 'wide');
     }
 
     const baseCount = rosetteCount * 3;
@@ -702,21 +938,34 @@ export function buildCakeRig(
       tuft.position.set(pt.x, 0.045, pt.z);
       tuft.rotation.y = Math.atan2(pt.nx, pt.nz);
       tuft.castShadow = true;
-      exteriorGroup.add(tuft);
+      addExteriorDeco(tuft, 'fine');
     }
 
     const shavingGeo = track(createCurvedShavingGeometry());
+    const curlGeo = track(createChocolateCurlGeometry());
     const shavingMat1 = track(
-      new THREE.MeshStandardMaterial({ color: '#633821', roughness: 0.58, side: THREE.DoubleSide })
+      new THREE.MeshPhysicalMaterial({
+        color: '#5C311C',
+        roughness: 0.42,
+        clearcoat: 0.35,
+        clearcoatRoughness: 0.32,
+        side: THREE.DoubleSide,
+      })
     );
     const shavingMat2 = track(
-      new THREE.MeshStandardMaterial({ color: '#9D6D4C', roughness: 0.65, side: THREE.DoubleSide })
+      new THREE.MeshPhysicalMaterial({
+        color: '#956443',
+        roughness: 0.48,
+        clearcoat: 0.28,
+        clearcoatRoughness: 0.35,
+        side: THREE.DoubleSide,
+      })
     );
     const innerBoundR = Math.max(0.25, R - rosetteRadius * 2.05);
     const innerBoundW = Math.max(0.35, W - rosetteRadius * 4.1);
     const innerBoundD = Math.max(0.3, D - rosetteRadius * 4.1);
 
-    for (let i = 0; i < 120; i++) {
+    for (let i = 0; i < 108; i++) {
       let x = 0;
       let z = 0;
       if (shape === 'round') {
@@ -732,25 +981,37 @@ export function buildCakeRig(
         shape === 'round'
           ? Math.hypot(x, z) / Math.max(0.1, innerBoundR)
           : Math.max(Math.abs(x) / (innerBoundW / 2), Math.abs(z) / (innerBoundD / 2));
-      const moundY = H + 0.012 + (1 - distNorm * distNorm) * 0.072 * rand();
+      const moundY = H + 0.015 + (1 - distNorm * distNorm) * 0.078 * rand();
 
-      const shard = new THREE.Mesh(shavingGeo, i % 3 === 0 ? shavingMat2 : shavingMat1);
+      const useCurl = i % 3 === 0;
+      const glbCurl = useCurl ? cloneBakeryModel('chocolate_curl', 0.11 * (0.75 + rand() * 0.5)) : null;
+      const shard =
+        glbCurl ??
+        new THREE.Mesh(
+          useCurl ? curlGeo : shavingGeo,
+          i % 4 === 0 ? shavingMat2 : shavingMat1
+        );
       shard.position.set(x, moundY, z);
-      shard.rotation.set(rand() * 1.1, rand() * Math.PI * 2, rand() * 0.9);
-      shard.scale.setScalar(0.65 + rand() * 0.9);
-      exteriorGroup.add(shard);
+      shard.rotation.set(rand() * 1.4, rand() * Math.PI * 2, rand() * 1.2);
+      if (!glbCurl) {
+        shard.scale.setScalar(0.7 + rand() * 0.85);
+      }
+      shard.castShadow = true;
+      addExteriorDeco(shard, 'fine');
     }
   } else if (state.design === 'crema_frutas') {
-    const chantillyBundle = createFillingTextureBundle(
-      FILLING_OPTIONS.find((f) => f.id === 'crema_frutillas')!
-    );
-    chantillyBundle.map.dispose();
+    const chantillyTex = createButtercreamTextureBundle('#F7EFE3', 'chantilly');
+    track(chantillyTex.map);
+    track(chantillyTex.normalMap);
+    track(chantillyTex.roughnessMap);
+
     const creamMat = track(
       new THREE.MeshPhysicalMaterial({
-        color: '#F7EFE3',
-        bumpMap: track(chantillyBundle.bumpMap),
-        bumpScale: 0.022,
-        roughness: 0.54,
+        map: chantillyTex.map,
+        normalMap: chantillyTex.normalMap,
+        normalScale: new THREE.Vector2(0.75, 0.75),
+        roughnessMap: chantillyTex.roughnessMap,
+        roughness: 1.0,
         sheen: 0.65,
         sheenColor: new THREE.Color('#FFFDF8'),
       })
@@ -775,6 +1036,7 @@ export function buildCakeRig(
     const rosetteCount = Math.max(8, Math.round(shape === 'round' ? R * 7.8 : (W + D) * 3));
     const rosetteR = Math.min(0.19, (shape === 'round' ? R : Math.min(W, D) / 2) * 0.22);
     const rosetteGeo = track(createPipedRosetteGeometry(rosetteR, rosetteR * 1.05));
+    sliceRosetteTemplate = { geo: rosetteGeo, mat: creamPipingMat };
     const topPts = samplePerimeter(shape, R, W, D, rosetteCount, rosetteR * 0.95);
 
     // Gajos curvos reales de durazno en almíbar con brillo translúcido
@@ -789,6 +1051,7 @@ export function buildCakeRig(
       })
     );
     const peachGeo = track(createCurvedPeachWedgeGeometry(rosetteR * 0.72));
+    slicePeachTemplate = { geo: peachGeo, mat: peachMat };
 
     // Merenguitos rizados artesanales con tono vainilla tostado suave para buen contraste
     const meringueMat = track(
@@ -807,13 +1070,15 @@ export function buildCakeRig(
       ros.scale.setScalar(0.93 + rand() * 0.14);
       ros.castShadow = true;
       ros.receiveShadow = true;
-      exteriorGroup.add(ros);
+      ros.userData.isRosette = true;
+      addExteriorDeco(ros, 'wide');
 
-      const peach = new THREE.Mesh(peachGeo, peachMat);
+      const peachGlb = cloneBakeryModel('peach_wedge', rosetteR * 1.45);
+      const peach = peachGlb ?? new THREE.Mesh(peachGeo, peachMat);
       peach.position.set(pt.x, H + rosetteR * 1.12, pt.z);
       peach.rotation.set(0.32, -pt.angle + 0.5, 0.22);
       peach.castShadow = true;
-      exteriorGroup.add(peach);
+      addExteriorDeco(peach, 'wide');
 
       const nextPt = topPts[(i + 1) % topPts.length];
       const mx = (pt.x + nextPt.x) * 0.5;
@@ -822,10 +1087,10 @@ export function buildCakeRig(
       mer.position.set(mx, H + rosetteR * 0.36, mz);
       mer.rotation.z = (rand() - 0.5) * 0.25;
       mer.castShadow = true;
-      exteriorGroup.add(mer);
+      addExteriorDeco(mer, 'wide');
     }
 
-    // Centro abundante con LÁMINAS FINAS DE FRUTILLAS FRESCAS en abanico (Foto 2)
+    // Centro abundante con FRUTILLAS 3D ESCULPIDAS (mitades + enteras con cáliz) y HOJAS DE MENTA fresca
     const sliceTex = track(createStrawberrySliceTexture());
     const skinTex = track(createStrawberrySkinTexture());
     const sliceFaceMat = track(
@@ -846,11 +1111,33 @@ export function buildCakeRig(
         clearcoat: 0.92,
       })
     );
-    const slicePlaneGeo = track(new THREE.PlaneGeometry(0.24, 0.28));
-    const backDomeGeo = track(new THREE.SphereGeometry(0.095, 12, 8, 0, Math.PI * 2, 0, Math.PI * 0.45));
-    backDomeGeo.scale(0.95, 0.38, 1.25);
+    const calyxMat = track(
+      new THREE.MeshPhysicalMaterial({
+        color: '#3F7D28',
+        roughness: 0.45,
+        sheen: 0.3,
+        sheenColor: new THREE.Color('#78B852'),
+      })
+    );
+    const mintMat = track(
+      new THREE.MeshPhysicalMaterial({
+        color: '#2F6F27',
+        roughness: 0.36,
+        clearcoat: 0.22,
+        sheen: 0.35,
+        sheenColor: new THREE.Color('#8ED06C'),
+        side: THREE.DoubleSide,
+      })
+    );
 
-    const berryCount = Math.round(30 + state.guests * 0.5);
+    const halfBerryGeos = createSculptedHalfStrawberryGeometries();
+    track(halfBerryGeos.backGeo);
+    track(halfBerryGeos.cutFaceGeo);
+    const wholeBerryGeo = track(createSculptedWholeStrawberryGeometry());
+    const calyxGeo = track(createStrawberryCalyxGeometry());
+    const mintGeo = track(createMintLeafGeometry());
+
+    const berryCount = Math.round(28 + state.guests * 0.45);
     const innerRBound = Math.max(0.22, R - rosetteR * 2.0);
     const innerWBound = Math.max(0.32, W - rosetteR * 4.0);
     const innerDBound = Math.max(0.26, D - rosetteR * 4.0);
@@ -861,7 +1148,7 @@ export function buildCakeRig(
       let radialAngle = rand() * Math.PI * 2;
       if (shape === 'round') {
         const rr = Math.sqrt((i + 0.5) / berryCount) * innerRBound;
-        radialAngle = i * 2.39996 + (rand() - 0.5) * 0.35; // Distribución espiral áurea (abanico natural)
+        radialAngle = i * 2.39996 + (rand() - 0.5) * 0.35; // Distribución espiral áurea
         x = Math.cos(radialAngle) * rr;
         z = Math.sin(radialAngle) * rr;
       } else {
@@ -873,47 +1160,100 @@ export function buildCakeRig(
           ? Math.hypot(x, z) / Math.max(0.1, innerRBound)
           : Math.max(Math.abs(x) / (innerWBound / 2), Math.abs(z) / (innerDBound / 2));
 
-      const sliceGroup = new THREE.Group();
-      const frontSlice = new THREE.Mesh(slicePlaneGeo, sliceFaceMat);
-      frontSlice.rotation.x = -Math.PI / 2;
-      frontSlice.castShadow = true;
-      sliceGroup.add(frontSlice);
+      const baseY = H + 0.024 + (1 - distNorm * distNorm) * 0.125;
 
-      // Algunas láminas muestran el dorso con semillitas para variedad fotorrealista
-      if (i % 3 === 0) {
-        const back = new THREE.Mesh(backDomeGeo, skinBackMat);
-        back.position.y = 0.008;
-        sliceGroup.add(back);
+      // Alternar frutillas enteras 3D (con cáliz verde) y mitades 3D acorazonadas mostrando pulpa y semillas
+      if (i % 4 === 0) {
+        const glbWhole = cloneBakeryModel('strawberry_whole', 0.2 * (0.85 + rand() * 0.3));
+        if (glbWhole) {
+          glbWhole.position.set(x, baseY - 0.015, z);
+          glbWhole.rotation.set((rand() - 0.5) * 0.5, rand() * Math.PI * 2, (rand() - 0.5) * 0.5);
+          addExteriorDeco(glbWhole, 'fine');
+        } else {
+          const wholeGroup = new THREE.Group();
+          const body = new THREE.Mesh(wholeBerryGeo, skinBackMat);
+          body.castShadow = true;
+          wholeGroup.add(body);
+          const calyx = new THREE.Mesh(calyxGeo, calyxMat);
+          calyx.position.y = 0.095;
+          calyx.rotation.y = rand() * Math.PI;
+          wholeGroup.add(calyx);
+          wholeGroup.position.set(x, baseY + 0.032, z);
+          wholeGroup.rotation.set((rand() - 0.5) * 0.65, rand() * Math.PI * 2, (rand() - 0.5) * 0.65);
+          wholeGroup.scale.setScalar(0.85 + rand() * 0.32);
+          addExteriorDeco(wholeGroup, 'fine');
+        }
+      } else {
+        const glbHalf = cloneBakeryModel('strawberry_half', 0.21 * (0.85 + rand() * 0.32));
+        if (glbHalf) {
+          glbHalf.position.set(x, baseY, z);
+          glbHalf.rotation.set((rand() - 0.5) * 0.45 + 0.25, -radialAngle + Math.PI / 2, (rand() - 0.5) * 0.35);
+          addExteriorDeco(glbHalf, 'fine');
+        } else {
+          const halfGroup = new THREE.Group();
+          const back = new THREE.Mesh(halfBerryGeos.backGeo, skinBackMat);
+          back.castShadow = true;
+          halfGroup.add(back);
+
+          const cutFace = new THREE.Mesh(halfBerryGeos.cutFaceGeo, sliceFaceMat);
+          cutFace.position.y = -0.002;
+          cutFace.userData.skipAO = true;
+          halfGroup.add(cutFace);
+
+          const showCutUp = i % 3 !== 0;
+          halfGroup.position.set(x, baseY + (showCutUp ? 0.015 : 0.004), z);
+          halfGroup.rotation.set(
+            (showCutUp ? Math.PI : 0) + (rand() - 0.5) * 0.42 + 0.22,
+            -radialAngle + Math.PI / 2,
+            (rand() - 0.5) * 0.32
+          );
+          halfGroup.scale.setScalar(0.88 + rand() * 0.34);
+          addExteriorDeco(halfGroup, 'fine');
+        }
       }
+    }
 
-      sliceGroup.position.set(x, H + 0.025 + (1 - distNorm * distNorm) * 0.13, z);
-      // Inclinar las láminas en abanico suave desde el centro hacia afuera
-      sliceGroup.rotation.set(
-        (rand() - 0.5) * 0.45 + 0.25,
-        -radialAngle + Math.PI / 2,
-        (rand() - 0.5) * 0.35
-      );
-      sliceGroup.scale.setScalar(0.82 + rand() * 0.36);
-      exteriorGroup.add(sliceGroup);
+    // Hojas frescas de menta 3D intercaladas para contraste botánico natural
+    const mintCount = Math.max(5, Math.round(topPts.length * 0.65));
+    for (let m = 0; m < mintCount; m++) {
+      const pt = topPts[Math.floor((m / mintCount) * topPts.length) % topPts.length];
+      const glbMint = cloneBakeryModel('mint_leaf', 0.16);
+      const leaf = glbMint ?? new THREE.Mesh(mintGeo, mintMat);
+      leaf.position.set(pt.x * 0.84, H + 0.065, pt.z * 0.84);
+      leaf.rotation.set(0.25 + rand() * 0.25, -pt.angle + (rand() - 0.5) * 0.7, (rand() - 0.5) * 0.35);
+      leaf.scale.setScalar(0.85 + rand() * 0.4);
+      leaf.castShadow = true;
+      addExteriorDeco(leaf, 'fine');
     }
   } else if (state.design === 'buttercream_mariposas') {
-    const { map: sideMap, bumpMap: sideBump } = createButterflySpatulaSideTexture();
+    const { map: sideMap, normalMap: sideNormal, roughnessMap: sideRoughness } =
+      createButterflySpatulaSideTexture();
     track(sideMap);
-    track(sideBump);
+    track(sideNormal);
+    track(sideRoughness);
+
+    const topButterTex = createButtercreamTextureBundle('#F7F5F9', 'buttercream');
+    track(topButterTex.map);
+    track(topButterTex.normalMap);
+    track(topButterTex.roughnessMap);
 
     const topWhiteMat = track(
       new THREE.MeshPhysicalMaterial({
-        color: '#F7F5F9',
-        roughness: 0.38,
+        map: topButterTex.map,
+        normalMap: topButterTex.normalMap,
+        normalScale: new THREE.Vector2(0.55, 0.55),
+        roughnessMap: topButterTex.roughnessMap,
+        roughness: 1.0,
         sheen: 0.35,
       })
     );
     const sideSpatulaMat = track(
       new THREE.MeshPhysicalMaterial({
         map: sideMap,
-        bumpMap: sideBump,
-        bumpScale: 0.032,
-        roughness: 0.42,
+        normalMap: sideNormal,
+        normalScale: new THREE.Vector2(0.85, 0.85),
+        roughnessMap: sideRoughness,
+        roughness: 1.0,
         sheen: 0.32,
       })
     );
@@ -935,7 +1275,7 @@ export function buildCakeRig(
       track(
         new THREE.MeshPhysicalMaterial({
           color: hex,
-          roughness: 0.46,
+          roughness: 0.44,
           sheen: 0.38,
         })
       )
@@ -967,7 +1307,7 @@ export function buildCakeRig(
       sm.rotation.y = Math.atan2(pt.nx, pt.nz);
       sm.castShadow = true;
       sm.receiveShadow = true;
-      exteriorGroup.add(sm);
+      addExteriorDeco(sm, 'wide');
     }
 
     const goldMat = track(
@@ -987,12 +1327,12 @@ export function buildCakeRig(
         const rod = new THREE.Mesh(rodGeo, goldMat);
         rod.position.set(pt.x, 0.08 + rand() * (H * 0.25), pt.z);
         rod.rotation.set(0.3, Math.atan2(pt.nx, pt.nz), 0.7 + rand() * 0.8);
-        exteriorGroup.add(rod);
+        addExteriorDeco(rod, 'fine');
       } else {
         const pearl = new THREE.Mesh(pearlGeo, goldMat);
         pearl.position.set(pt.x, 0.06 + rand() * (H * 0.34), pt.z);
         pearl.scale.setScalar(0.7 + rand() * 0.65);
-        exteriorGroup.add(pearl);
+        addExteriorDeco(pearl, 'fine');
       }
     }
 
@@ -1025,7 +1365,7 @@ export function buildCakeRig(
       puff.rotation.y = -pt.angle + (rand() - 0.5) * 0.4;
       puff.castShadow = true;
       puff.receiveShadow = true;
-      exteriorGroup.add(puff);
+      addExteriorDeco(puff, 'wide');
     }
 
     const wingTex1 = track(createButterflyWingTexture('#C69CE0', '#EBC4DC'));
@@ -1050,24 +1390,36 @@ export function buildCakeRig(
         metalness: 0.15,
       })
     );
-    const wingPlaneGeo = track(new THREE.PlaneGeometry(0.28, 0.3));
-    wingPlaneGeo.translate(0.14, 0, 0);
+    const wingPlaneGeo = track(createCurvedButterflyWingGeometry());
     const bodyGeo = track(new THREE.CylinderGeometry(0.01, 0.008, 0.14, 6));
+    const antennaGeo = track(new THREE.CylinderGeometry(0.0025, 0.0018, 0.06, 4));
 
     const createButterfly = (mat: THREE.MeshStandardMaterial, scale: number) => {
+      const glbBf = cloneBakeryModel('butterfly', 0.45 * scale);
+      if (glbBf) return glbBf;
+
       const bf = new THREE.Group();
       const rightWing = new THREE.Mesh(wingPlaneGeo, mat);
-      rightWing.rotation.y = -0.48;
+      rightWing.rotation.y = -0.46;
+      rightWing.userData.skipAO = true;
       bf.add(rightWing);
 
       const leftWing = new THREE.Mesh(wingPlaneGeo, mat);
       leftWing.scale.x = -1;
-      leftWing.rotation.y = 0.48;
+      leftWing.rotation.y = 0.46;
+      leftWing.userData.skipAO = true;
       bf.add(leftWing);
 
       const body = new THREE.Mesh(bodyGeo, goldMat);
       body.rotation.x = Math.PI / 2;
       bf.add(body);
+
+      for (const side of [-1, 1]) {
+        const ant = new THREE.Mesh(antennaGeo, goldMat);
+        ant.position.set(side * 0.014, 0.018, 0.075);
+        ant.rotation.set(0.65, 0, -side * 0.35);
+        bf.add(ant);
+      }
 
       bf.scale.setScalar(scale);
       return bf;
@@ -1086,13 +1438,21 @@ export function buildCakeRig(
       const bf = createButterfly(bIdx % 2 === 0 ? wingMat1 : wingMat2, cfg.scale);
       bf.position.set(pt.x * 0.88, H + cfg.elev, pt.z * 0.88);
       bf.rotation.set(cfg.tiltX, -pt.angle + cfg.rotY, 0.12);
-      exteriorGroup.add(bf);
+      addExteriorDeco(bf, 'wide');
     });
   } else if (state.design === 'liso_personalizado') {
+    const smoothTex = createButtercreamTextureBundle(state.customBaseColor, 'buttercream');
+    track(smoothTex.map);
+    track(smoothTex.normalMap);
+    track(smoothTex.roughnessMap);
+
     const baseMat = track(
       new THREE.MeshPhysicalMaterial({
-        color: state.customBaseColor,
-        roughness: 0.38,
+        map: smoothTex.map,
+        normalMap: smoothTex.normalMap,
+        normalScale: new THREE.Vector2(0.65, 0.65),
+        roughnessMap: smoothTex.roughnessMap,
+        roughness: 1.0,
         sheen: 0.35,
       })
     );
@@ -1116,39 +1476,29 @@ export function buildCakeRig(
     for (const pt of basePts) {
       const p = new THREE.Mesh(pearlGeo, accentMat);
       p.position.set(pt.x, 0.045, pt.z);
-      exteriorGroup.add(p);
+      addExteriorDeco(p, 'fine');
     }
 
     if (state.hasChocolateDrip) {
       const dripMat = track(
         new THREE.MeshPhysicalMaterial({
-          color: '#32140A',
+          color: '#2F1208',
           roughness: 0.14,
-          clearcoat: 0.95,
-          clearcoatRoughness: 0.08,
+          clearcoat: 0.96,
+          clearcoatRoughness: 0.07,
         })
       );
-      const topDripGeo = track(
-        createSlabGeometry(shape, R + 0.012, W + 0.024, D + 0.024, 0.036, 0.014)
+      dripMatForCutaway = dripMat;
+
+      const dripGeo = track(
+        shape === 'round'
+          ? createRoundChocolateDripGeometry(R, H)
+          : createRectChocolateDripGeometry(W, D, H)
       );
-      const topDrip = new THREE.Mesh(topDripGeo, dripMat);
-      topDrip.position.y = H + 0.008;
-      exteriorGroup.add(topDrip);
-
-      const dripPts = samplePerimeter(shape, R + 0.012, W + 0.024, D + 0.024, 28, 0);
-      const dropTipGeo = track(new THREE.SphereGeometry(0.036, 10, 10));
-
-      for (const pt of dripPts) {
-        const dropLen = H * (0.18 + rand() * 0.44);
-        const dropStemGeo = track(new THREE.CylinderGeometry(0.032, 0.026, dropLen, 8));
-        const stem = new THREE.Mesh(dropStemGeo, dripMat);
-        stem.position.set(pt.x, H - dropLen / 2, pt.z);
-        exteriorGroup.add(stem);
-
-        const tip = new THREE.Mesh(dropTipGeo, dripMat);
-        tip.position.set(pt.x, H - dropLen, pt.z);
-        exteriorGroup.add(tip);
-      }
+      const dripMesh = new THREE.Mesh(dripGeo, dripMat);
+      dripMesh.castShadow = true;
+      dripMesh.receiveShadow = true;
+      exteriorGroup.add(dripMesh);
     } else {
       const goldMat = track(
         new THREE.MeshStandardMaterial({ color: '#DFB65F', metalness: 0.85, roughness: 0.2 })
@@ -1158,7 +1508,7 @@ export function buildCakeRig(
       for (const pt of topPts) {
         const mp = new THREE.Mesh(miniPearlGeo, goldMat);
         mp.position.set(pt.x, H + 0.024, pt.z);
-        exteriorGroup.add(mp);
+        addExteriorDeco(mp, 'fine');
       }
     }
   } else {
@@ -1167,10 +1517,18 @@ export function buildCakeRig(
     const accentHex = state.customImage?.accentColor ?? '#D9B15F';
     const placement = state.customImage?.placement ?? 'top_sheet';
 
+    const customButterTex = createButtercreamTextureBundle(primaryHex, 'buttercream');
+    track(customButterTex.map);
+    track(customButterTex.normalMap);
+    track(customButterTex.roughnessMap);
+
     const primaryMat = track(
       new THREE.MeshPhysicalMaterial({
-        color: primaryHex,
-        roughness: 0.4,
+        map: customButterTex.map,
+        normalMap: customButterTex.normalMap,
+        normalScale: new THREE.Vector2(0.55, 0.55),
+        roughnessMap: customButterTex.roughnessMap,
+        roughness: 1.0,
         sheen: 0.3,
       })
     );
@@ -1230,6 +1588,8 @@ export function buildCakeRig(
           metalness: 0.02,
         })
       );
+      sheetMatForCutaway = sheetMat;
+      sheetFrameMatForCutaway = secondaryMat;
 
       if (shape === 'round') {
         const sheetGeo = track(new THREE.CylinderGeometry(R * 0.78, R * 0.78, 0.014, 64));
@@ -1248,12 +1608,14 @@ export function buildCakeRig(
     const rosCount = Math.max(10, Math.round(shape === 'round' ? R * 9.5 : (W + D) * 3.5));
     const rosR = Math.min(0.14, (shape === 'round' ? R : Math.min(W, D) / 2) * 0.16);
     const rosGeo = track(createPipedRosetteGeometry(rosR, rosR * 0.9));
+    sliceRosetteTemplate = { geo: rosGeo, mat: secondaryMat };
     const topPts = samplePerimeter(shape, R, W, D, rosCount, rosR * 0.82);
     for (const pt of topPts) {
       const ros = new THREE.Mesh(rosGeo, secondaryMat);
       ros.position.set(pt.x, H - 0.004, pt.z);
       ros.castShadow = true;
-      exteriorGroup.add(ros);
+      ros.userData.isRosette = true;
+      addExteriorDeco(ros, 'wide');
     }
 
     const basePts = samplePerimeter(shape, R + 0.025, W + 0.05, D + 0.05, 30, 0);
@@ -1261,12 +1623,12 @@ export function buildCakeRig(
     for (const pt of basePts) {
       const p = new THREE.Mesh(pearlGeo, accentMat);
       p.position.set(pt.x, 0.04, pt.z);
-      exteriorGroup.add(p);
+      addExteriorDeco(p, 'fine');
     }
   }
 
   // ------------------------------------------------------------------
-  // 4. VISTA "PORCIÓN CORTADA" (CUTAWAY CON PORCIÓN DESLIZADA)
+  // 4. VISTA "PORCIÓN CORTADA" (CUTAWAY CON PORCIÓN DESLIZADA Y DECORACIÓN COMPLETA)
   // ------------------------------------------------------------------
   const cutawayGroup = new THREE.Group();
   cutawayGroup.name = 'CutawayView';
@@ -1286,14 +1648,16 @@ export function buildCakeRig(
     frostingHex
   );
   track(crossSec.map);
-  track(crossSec.bumpMap);
+  track(crossSec.normalMap);
+  track(crossSec.roughnessMap);
 
   const cutFaceMat = track(
     new THREE.MeshStandardMaterial({
       map: crossSec.map,
-      bumpMap: crossSec.bumpMap,
-      bumpScale: 0.04,
-      roughness: 0.72,
+      normalMap: crossSec.normalMap,
+      normalScale: new THREE.Vector2(0.9, 0.9),
+      roughnessMap: crossSec.roughnessMap,
+      roughness: 1.0,
       side: THREE.DoubleSide,
     })
   );
@@ -1305,8 +1669,10 @@ export function buildCakeRig(
     // Ángulo de la cuña extraída (frente-derecha para que se luzca en vista 3/4)
     const sliceSpan = Math.PI * 0.36; // ~65°
     const sliceStart = Math.PI * 0.08; // theta Three.js (0 = +Z, PI/2 = +X)
-    const mainStart = sliceStart + sliceSpan;
+    const sliceEnd = sliceStart + sliceSpan;
+    const mainStart = sliceEnd;
     const mainSpan = Math.PI * 2 - sliceSpan;
+    const midTheta = sliceStart + sliceSpan / 2;
 
     // Cuerpo principal sin la cuña
     const mainArcGeo = track(
@@ -1326,7 +1692,6 @@ export function buildCakeRig(
     const cutBandH = cutInnerH * cutFillingRatio;
     const cutSpongeH = (cutInnerH - cutBandH * state.layers) / spongeCount;
 
-    // Alturas locales (desde y = -H/2 abajo hasta +H/2 arriba) de cada banda de relleno en el corte
     const cutBandSpecs: Array<{ localY: number; mat: THREE.Material; optId: string }> = [];
     if (state.layers === 1 && filling1MatForCutaway) {
       const yFromBottom = cutSpongeH + cutBandH / 2;
@@ -1340,7 +1705,7 @@ export function buildCakeRig(
 
     const reliefBandGeo = track(new THREE.CylinderGeometry(cutBandH * 0.46, cutBandH * 0.46, R * 0.91, 12));
     reliefBandGeo.rotateZ(Math.PI / 2);
-    reliefBandGeo.scale(1, 1, 0.22); // relieve cremoso sutil (~2–3 mm) que sobresale del corte
+    reliefBandGeo.scale(1, 1, 0.22);
 
     const cutBerryBitGeo = track(new THREE.SphereGeometry(cutBandH * 0.34, 10, 8));
     cutBerryBitGeo.scale(1.1, 0.8, 0.35);
@@ -1355,18 +1720,15 @@ export function buildCakeRig(
       const dirX = Math.sin(theta);
       const dirZ = Math.cos(theta);
       faceGroup.position.set((dirX * R) / 2, H / 2, (dirZ * R) / 2);
-      // Local +Z apunta estrictamente hacia afuera de la cara cortada
       faceGroup.rotation.y = pointIncreasingTheta ? theta + Math.PI / 2 : theta - Math.PI / 2;
 
       const face = new THREE.Mesh(cutPlaneGeo, cutFaceMat);
-      // Asegurar que el borde de cobertura lateral (x = +R/2 en la textura) siempre quede en el borde exterior (r = R)
       if (pointIncreasingTheta) {
         face.scale.x = -1;
       }
       face.receiveShadow = true;
       faceGroup.add(face);
 
-      // Bandas 3D de relleno que sobresalen hacia afuera (+Z local) en la cara cortada
       const stripOffsetX = pointIncreasingTheta ? R * 0.025 : -R * 0.025;
       for (const band of cutBandSpecs) {
         const strip = new THREE.Mesh(reliefBandGeo, band.mat);
@@ -1399,58 +1761,6 @@ export function buildCakeRig(
     addCutFace(cutawayGroup, sliceStart, true);
     addCutFace(cutawayGroup, mainStart, false);
 
-    // Decoración superior fiel sobre la torta cortada (rosetas + frutas / virutas según diseño)
-    const decoRosR = Math.min(0.16, R * 0.19);
-    const decoRosGeo = track(createPipedRosetteGeometry(decoRosR, decoRosR * 0.95));
-    const decoRosMat =
-      state.design === 'buttercream_mariposas'
-        ? track(new THREE.MeshPhysicalMaterial({ color: '#C5A2DB', roughness: 0.42 }))
-        : extTopMat;
-    const cutPeachMat = track(
-      new THREE.MeshPhysicalMaterial({
-        color: '#F8A918',
-        roughness: 0.14,
-        clearcoat: 0.9,
-      })
-    );
-    const cutPeachGeo = track(createCurvedPeachWedgeGeometry(decoRosR * 0.72));
-    const cutBerryMat = track(
-      new THREE.MeshPhysicalMaterial({ color: '#C81926', roughness: 0.15, clearcoat: 0.9 })
-    );
-    const cutBerryGeo = track(new THREE.SphereGeometry(0.105, 14, 10));
-    cutBerryGeo.scale(0.88, 1.28, 0.46);
-
-    const partialRosCount = 9;
-    for (let i = 0; i < partialRosCount; i++) {
-      const th = mainStart + 0.18 + (i / (partialRosCount - 1)) * (mainSpan - 0.36);
-      const rx = Math.sin(th) * (R - decoRosR * 0.95);
-      const rz = Math.cos(th) * (R - decoRosR * 0.95);
-      const rMesh = new THREE.Mesh(decoRosGeo, decoRosMat);
-      rMesh.position.set(rx, H - 0.008, rz);
-      rMesh.castShadow = true;
-      cutawayGroup.add(rMesh);
-
-      if (state.design === 'crema_frutas') {
-        const peach = new THREE.Mesh(cutPeachGeo, cutPeachMat);
-        peach.position.set(rx, H + decoRosR * 1.1, rz);
-        peach.rotation.set(0.2, th, 0.18);
-        cutawayGroup.add(peach);
-      }
-    }
-
-    // Frutillas en el centro de la parte principal cortada si es Clásica Crema & Frutas
-    if (state.design === 'crema_frutas') {
-      const innerCutR = Math.max(0.2, R - decoRosR * 2.1);
-      for (let i = 0; i < 16; i++) {
-        const th = mainStart + 0.25 + rand() * (mainSpan - 0.5);
-        const rr = 0.14 + Math.sqrt(rand()) * (innerCutR - 0.14);
-        const berry = new THREE.Mesh(cutBerryGeo, cutBerryMat);
-        berry.position.set(Math.sin(th) * rr, H + 0.055, Math.cos(th) * rr);
-        berry.rotation.set(0.75 + rand() * 0.8, rand() * Math.PI * 2, 0.2);
-        cutawayGroup.add(berry);
-      }
-    }
-
     // PORCIÓN CORTADA (cuña de 65° con sus 2 caras de capas + cobertura exterior)
     const sliceArcGeo = track(
       new THREE.CylinderGeometry(R, R, H, 24, 1, false, sliceStart, sliceSpan)
@@ -1464,25 +1774,92 @@ export function buildCakeRig(
     addCutFace(cutSliceGroup, sliceStart, false);
     addCutFace(cutSliceGroup, mainStart, true);
 
-    // Roseta (+ durazno y frutilla si es Crema & Frutas) coronando la porción cortada
-    const midTheta = sliceStart + sliceSpan / 2;
-    const srx = Math.sin(midTheta) * (R - decoRosR * 0.95);
-    const srz = Math.cos(midTheta) * (R - decoRosR * 0.95);
-    const sliceRos = new THREE.Mesh(decoRosGeo, decoRosMat);
-    sliceRos.position.set(srx, H - 0.008, srz);
-    sliceRos.castShadow = true;
-    cutSliceGroup.add(sliceRos);
+    // Distribuir fielmente TODOS los adornos exteriores entre el cuerpo principal y la porción cortada
+    let sliceHasRosette = false;
+    for (const { obj, kind } of exteriorDecorations) {
+      const rDist = Math.hypot(obj.position.x, obj.position.z);
+      if (rDist < 0.06) {
+        cutawayGroup.add(obj.clone());
+        continue;
+      }
+      const theta = (Math.atan2(obj.position.x, obj.position.z) + Math.PI * 2) % (Math.PI * 2);
+      const margin = kind === 'wide' ? Math.min(0.14, 0.14 / Math.max(0.4, rDist)) : 0.035;
 
-    if (state.design === 'crema_frutas') {
-      const sPeach = new THREE.Mesh(cutPeachGeo, cutPeachMat);
-      sPeach.position.set(srx, H + decoRosR * 1.1, srz);
-      sPeach.rotation.set(0.2, midTheta, 0.18);
-      cutSliceGroup.add(sPeach);
+      if (theta >= sliceStart + margin && theta <= sliceEnd - margin) {
+        cutSliceGroup.add(obj.clone());
+        if (obj.userData.isRosette) sliceHasRosette = true;
+      } else if (theta < sliceStart - margin || theta > sliceEnd + margin) {
+        cutawayGroup.add(obj.clone());
+      }
+    }
 
-      const sBerry = new THREE.Mesh(cutBerryGeo, cutBerryMat);
-      sBerry.position.set(Math.sin(midTheta) * (R * 0.56), H + 0.055, Math.cos(midTheta) * (R * 0.56));
-      sBerry.rotation.set(0.85, midTheta, 0.25);
-      cutSliceGroup.add(sBerry);
+    // Asegurar al menos una roseta (y durazno si aplica) coronando la porción cortada
+    if (!sliceHasRosette && sliceRosetteTemplate) {
+      const rPos = R - Math.min(0.18, R * 0.2);
+      const srx = Math.sin(midTheta) * rPos;
+      const srz = Math.cos(midTheta) * rPos;
+      const sliceRos = new THREE.Mesh(sliceRosetteTemplate.geo, sliceRosetteTemplate.mat);
+      sliceRos.position.set(srx, H - 0.008, srz);
+      sliceRos.castShadow = true;
+      cutSliceGroup.add(sliceRos);
+
+      if (slicePeachTemplate) {
+        const sPeach = new THREE.Mesh(slicePeachTemplate.geo, slicePeachTemplate.mat);
+        sPeach.position.set(srx, H + R * 0.2, srz);
+        sPeach.rotation.set(0.28, midTheta, 0.2);
+        sPeach.castShadow = true;
+        cutSliceGroup.add(sPeach);
+      }
+    }
+
+    // Drip continuo en cutaway para Diseño Liso con Drip
+    if (dripMatForCutaway) {
+      const mainDripGeo = track(createRoundChocolateDripGeometry(R, H, mainStart, mainSpan));
+      const mainDrip = new THREE.Mesh(mainDripGeo, dripMatForCutaway);
+      mainDrip.castShadow = true;
+      cutawayGroup.add(mainDrip);
+
+      const sliceDripGeo = track(createRoundChocolateDripGeometry(R, H, sliceStart, sliceSpan));
+      const sliceDrip = new THREE.Mesh(sliceDripGeo, dripMatForCutaway);
+      sliceDrip.castShadow = true;
+      cutSliceGroup.add(sliceDrip);
+    }
+
+    // Lámina comestible partida limpiamente entre cuerpo principal y porción
+    if (sheetMatForCutaway && sheetFrameMatForCutaway) {
+      const mainSheetGeo = track(
+        new THREE.CylinderGeometry(R * 0.78, R * 0.78, 0.014, 48, 1, false, mainStart, mainSpan)
+      );
+      const mainSheet = new THREE.Mesh(mainSheetGeo, [
+        sheetFrameMatForCutaway,
+        sheetMatForCutaway,
+        sheetFrameMatForCutaway,
+      ]);
+      mainSheet.position.y = H + 0.01;
+      cutawayGroup.add(mainSheet);
+
+      const sliceSheetGeo = track(
+        new THREE.CylinderGeometry(R * 0.78, R * 0.78, 0.014, 24, 1, false, sliceStart, sliceSpan)
+      );
+      const sliceSheet = new THREE.Mesh(sliceSheetGeo, [
+        sheetFrameMatForCutaway,
+        sheetMatForCutaway,
+        sheetFrameMatForCutaway,
+      ]);
+      sliceSheet.position.y = H + 0.01;
+      cutSliceGroup.add(sliceSheet);
+    }
+
+    // Miguitas reales de bizcochuelo sobre el plato en la zona del corte
+    const crumbGeo = track(new THREE.DodecahedronGeometry(0.016, 0));
+    for (let c = 0; c < 14; c++) {
+      const th = sliceStart + rand() * sliceSpan;
+      const rr = R * (0.3 + rand() * 0.75);
+      const crumb = new THREE.Mesh(crumbGeo, spongeTopMat);
+      crumb.position.set(Math.sin(th) * rr, 0.011, Math.cos(th) * rr);
+      crumb.scale.set(0.6 + rand() * 0.9, 0.45 + rand() * 0.4, 0.6 + rand() * 0.9);
+      crumb.rotation.set(rand() * 3, rand() * 3, rand() * 3);
+      cutawayGroup.add(crumb);
     }
 
     // Dirección exacta de la bisectriz de la porción
@@ -1491,13 +1868,14 @@ export function buildCakeRig(
     // Rectangular: corte transversal frontal que revela las capas a lo ancho + porción frontal deslizada
     const sliceDepth = D * 0.28;
     const mainDepth = D - sliceDepth;
+    const cutZ = D / 2 - sliceDepth;
 
     const mainBoxGeo = track(new THREE.BoxGeometry(W, H, mainDepth));
     const mainBoxMats = [
       extSideMat, // +x
       extSideMat, // -x
-      extTopMat,  // +y
-      extTopMat,  // -y
+      extTopMat, // +y
+      extTopMat, // -y
       cutFaceMat, // +z (cara cortada frontal expuesta!)
       extSideMat, // -z
     ];
@@ -1513,8 +1891,8 @@ export function buildCakeRig(
     const sliceBoxMats = [
       cutFaceMat, // +x
       cutFaceMat, // -x
-      extTopMat,  // +y
-      extTopMat,  // -y
+      extTopMat, // +y
+      extTopMat, // -y
       extSideMat, // +z
       cutFaceMat, // -z (cara cortada trasera!)
     ];
@@ -1524,7 +1902,127 @@ export function buildCakeRig(
     sliceBox.receiveShadow = true;
     cutSliceGroup.add(sliceBox);
 
+    // Distribuir adornos exteriores en las caras no cortadas de la torta rectangular y la porción
+    for (const { obj, kind } of exteriorDecorations) {
+      const ox = obj.position.x;
+      const oz = obj.position.z;
+      const margin = kind === 'wide' ? 0.11 : 0.03;
+
+      if (oz < cutZ - margin) {
+        cutawayGroup.add(obj.clone());
+      } else if (oz > cutZ + margin && Math.abs(ox) < sliceW / 2 - margin) {
+        cutSliceGroup.add(obj.clone());
+      }
+    }
+
+    // Drip continuo en cutaway rectangular
+    if (dripMatForCutaway) {
+      const mainDripGeo = track(
+        createRectChocolateDripGeometry(W, mainDepth, H, { front: true })
+      );
+      const mainDrip = new THREE.Mesh(mainDripGeo, dripMatForCutaway);
+      mainDrip.position.z = -sliceDepth / 2;
+      mainDrip.castShadow = true;
+      cutawayGroup.add(mainDrip);
+
+      const sliceDripGeo = track(
+        createRectChocolateDripGeometry(sliceW, sliceDepth, H, {
+          back: true,
+          left: true,
+          right: true,
+        })
+      );
+      const sliceDrip = new THREE.Mesh(sliceDripGeo, dripMatForCutaway);
+      sliceDrip.position.z = mainDepth / 2;
+      sliceDrip.castShadow = true;
+      cutSliceGroup.add(sliceDrip);
+    }
+
+    // Lámina comestible en rectangular cutaway (recortada al cuerpo principal)
+    if (sheetMatForCutaway) {
+      const sheetW = W * 0.78;
+      const sheetD = D * 0.78;
+      const mainSheetMaxZ = Math.min(sheetD / 2, cutZ - 0.02);
+      const mainSheetMinZ = -sheetD / 2;
+      const mainSheetD = mainSheetMaxZ - mainSheetMinZ;
+      if (mainSheetD > 0.05) {
+        const uvFrac = mainSheetD / sheetD;
+        const mSheetGeo = track(new THREE.PlaneGeometry(sheetW, mainSheetD));
+        mSheetGeo.rotateX(-Math.PI / 2);
+        const uv = mSheetGeo.attributes.uv;
+        for (let i = 0; i < uv.count; i++) {
+          uv.setY(i, 1 - (1 - uv.getY(i)) * uvFrac);
+        }
+        const mSheet = new THREE.Mesh(mSheetGeo, sheetMatForCutaway);
+        mSheet.position.set(0, H + 0.016, (mainSheetMinZ + mainSheetMaxZ) / 2);
+        cutawayGroup.add(mSheet);
+      }
+    }
+
+    // Miguitas reales de bizcochuelo delante del corte
+    const crumbGeo = track(new THREE.DodecahedronGeometry(0.016, 0));
+    for (let c = 0; c < 12; c++) {
+      const crumb = new THREE.Mesh(crumbGeo, spongeTopMat);
+      crumb.position.set((rand() - 0.5) * sliceW * 0.9, 0.011, cutZ + rand() * 0.14);
+      crumb.scale.set(0.6 + rand() * 0.9, 0.45 + rand() * 0.4, 0.6 + rand() * 0.9);
+      crumb.rotation.set(rand() * 3, rand() * 3, rand() * 3);
+      cutawayGroup.add(crumb);
+    }
+
     cutSliceDir.set(0, 0, 1);
+  }
+
+  // ------------------------------------------------------------------
+  // 5. PLAQUITA DE DEDICATORIA 3D SOBRE EL PLATO (SI EL CLIENTE ESCRIBIÓ UNA)
+  // ------------------------------------------------------------------
+  const cleanDedication = state.dedication.trim();
+  if (cleanDedication.length > 0) {
+    const isDarkStyle = state.design === 'choco_ganache' || state.hasChocolateDrip;
+    const plaqueTex = track(createDedicationPlaqueTexture(cleanDedication, isDarkStyle));
+    const plaqueW = Math.min(0.84, Math.max(0.54, (shape === 'round' ? R : W * 0.5) * 0.72));
+    const plaqueH = plaqueW * 0.375;
+
+    const plaqueBaseGeo = track(
+      createSlabGeometry('rectangular', 1, plaqueW, plaqueH, 0.022, 0.005)
+    );
+    const plaqueBaseMat = track(
+      new THREE.MeshPhysicalMaterial({
+        color: isDarkStyle ? '#31150B' : '#F8EFE2',
+        roughness: isDarkStyle ? 0.22 : 0.34,
+        clearcoat: isDarkStyle ? 0.8 : 0.4,
+      })
+    );
+    const plaqueFaceMat = track(
+      new THREE.MeshPhysicalMaterial({
+        map: plaqueTex,
+        roughness: 0.24,
+        clearcoat: 0.55,
+      })
+    );
+    const plaqueFaceGeo = track(new THREE.PlaneGeometry(plaqueW - 0.012, plaqueH - 0.012));
+    plaqueFaceGeo.rotateX(-Math.PI / 2);
+
+    const plaqueGroup = new THREE.Group();
+    const baseMesh = new THREE.Mesh(plaqueBaseGeo, plaqueBaseMat);
+    baseMesh.castShadow = true;
+    baseMesh.receiveShadow = true;
+    plaqueGroup.add(baseMesh);
+
+    const faceMesh = new THREE.Mesh(plaqueFaceGeo, plaqueFaceMat);
+    faceMesh.position.y = 0.012;
+    plaqueGroup.add(faceMesh);
+
+    // Ubicar la plaquita inclinada adelante-izquierda sobre el borde del plato (no estorba la porción cortada)
+    if (shape === 'round') {
+      const th = -Math.PI * 0.16;
+      const dist = R + 0.19;
+      plaqueGroup.position.set(Math.sin(th) * dist, 0.078, Math.cos(th) * dist);
+      plaqueGroup.rotation.set(0.95, th, 0);
+    } else {
+      plaqueGroup.position.set(-W * 0.28, 0.078, D / 2 + 0.18);
+      plaqueGroup.rotation.set(0.95, -0.18, 0);
+    }
+    standGroup.add(plaqueGroup);
   }
 
   return {

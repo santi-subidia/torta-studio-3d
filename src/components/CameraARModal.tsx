@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
-import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import {
   Camera,
   Download,
@@ -16,6 +15,7 @@ import {
   STORE_CONFIG,
   type CakeConfigState,
 } from '../config/cakeConfig';
+import { createBakeryStudioEnvMap } from '../three/bakeryEnvironment';
 import { buildCakeRig, type CakeRig } from '../three/buildCake';
 import { exportCakeForNativeAR, type ARExportResult } from '../three/exportAR';
 
@@ -203,18 +203,15 @@ export function CameraARModal({
     renderer.setSize(w, h);
     renderer.shadowMap.enabled = true;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMapping = THREE.AgXToneMapping;
+    renderer.toneMappingExposure = 1.02;
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     host.appendChild(renderer.domElement);
     filterRendererRef.current = renderer;
 
-    const pmrem = new THREE.PMREMGenerator(renderer);
-    const roomEnv = new RoomEnvironment();
-    const envRT = pmrem.fromScene(roomEnv, 0.04);
+    const envRT = createBakeryStudioEnvMap(renderer);
     scene.environment = envRT.texture;
-    scene.environmentIntensity = 0.6;
-    roomEnv.dispose();
-    pmrem.dispose();
+    scene.environmentIntensity = 0.72;
 
     const hemi = new THREE.HemisphereLight('#FFFFFF', '#B59B82', 0.9);
     scene.add(hemi);

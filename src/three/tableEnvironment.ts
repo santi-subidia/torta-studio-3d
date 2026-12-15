@@ -259,6 +259,7 @@ export function buildTableStage(initialStyle: TableStyleId = 'wood'): TableStage
   standShadowGeo.rotateX(-Math.PI / 2);
   const standContactShadow = new THREE.Mesh(standShadowGeo, contactShadowMat);
   standContactShadow.position.y = tableY + 0.003;
+  standContactShadow.userData.skipAO = true;
   group.add(standContactShadow);
 
   // ------------------------------------------------------------------
@@ -333,6 +334,7 @@ export function buildTableStage(initialStyle: TableStyleId = 'wood'): TableStage
   const gobletGeo = track(new THREE.LatheGeometry(gobletPoints, 32));
   const gobletMesh = new THREE.Mesh(gobletGeo, glassMat);
   gobletMesh.castShadow = true;
+  gobletMesh.userData.skipAO = true;
   gobletGroup.add(gobletMesh);
 
   // Líquido (champagne / sidra) adentro para hacer la copa súper legible contra fondos claros
@@ -344,11 +346,13 @@ export function buildTableStage(initialStyle: TableStyleId = 'wood'): TableStage
   ];
   const liquidGeo = track(new THREE.LatheGeometry(liquidPoints, 28));
   const liquidMesh = new THREE.Mesh(liquidGeo, wineMat);
+  liquidMesh.userData.skipAO = true;
   gobletGroup.add(liquidMesh);
 
   const gobletShadow = new THREE.Mesh(track(new THREE.PlaneGeometry(1.05, 1.05)), contactShadowMat);
   gobletShadow.rotation.x = -Math.PI / 2;
   gobletShadow.position.y = 0.004;
+  gobletShadow.userData.skipAO = true;
   gobletGroup.add(gobletShadow);
   gobletGroup.position.y = tableY;
   propsGroup.add(gobletGroup);
@@ -404,6 +408,7 @@ export function buildTableStage(initialStyle: TableStyleId = 'wood'): TableStage
   const plateShadow = new THREE.Mesh(track(new THREE.PlaneGeometry(2.15, 2.15)), contactShadowMat);
   plateShadow.rotation.x = -Math.PI / 2;
   plateShadow.position.y = 0.004;
+  plateShadow.userData.skipAO = true;
   dessertSetGroup.add(plateShadow);
   dessertSetGroup.position.y = tableY;
   propsGroup.add(dessertSetGroup);
@@ -434,6 +439,7 @@ export function buildTableStage(initialStyle: TableStyleId = 'wood'): TableStage
   const mugShadow = new THREE.Mesh(track(new THREE.PlaneGeometry(1.15, 1.15)), contactShadowMat);
   mugShadow.rotation.x = -Math.PI / 2;
   mugShadow.position.y = 0.004;
+  mugShadow.userData.skipAO = true;
   mugGroup.add(mugShadow);
   mugGroup.position.y = tableY;
   propsGroup.add(mugGroup);

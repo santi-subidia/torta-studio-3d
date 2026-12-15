@@ -1,6 +1,10 @@
 import * as THREE from 'three';
 import type { CakeShape, FillingId, FillingOption } from '../config/cakeConfig';
 import {
+  cloneBakeryModel,
+  createSculptedHalfStrawberryGeometries,
+} from './bakeryAssets';
+import {
   createFillingTextureBundle,
   createStrawberrySkinTexture,
   createStrawberrySliceTexture,
@@ -252,22 +256,21 @@ function createSculptedFillingGeometry(
 function createHalvedStrawberry(
   skinMat: THREE.Material,
   sliceMat: THREE.Material,
+  halfGeos: { backGeo: THREE.BufferGeometry; cutFaceGeo: THREE.BufferGeometry },
   scale = 1
 ): THREE.Group {
+  const glbClone = cloneBakeryModel('strawberry_half', 0.21 * scale);
+  if (glbClone) return glbClone;
+
   const g = new THREE.Group();
 
-  // Media esfera alargada para el dorso rojo brillante
-  const backGeo = new THREE.SphereGeometry(0.082, 14, 10, 0, Math.PI * 2, 0, Math.PI * 0.52);
-  backGeo.scale(0.92, 0.52, 1.24);
-  const backMesh = new THREE.Mesh(backGeo, skinMat);
+  const backMesh = new THREE.Mesh(halfGeos.backGeo, skinMat);
   backMesh.castShadow = true;
   g.add(backMesh);
 
-  // Cara cortada plana con textura realista de pulpa rosada-blanca
-  const cutGeo = new THREE.PlaneGeometry(0.155, 0.205);
-  cutGeo.rotateX(Math.PI / 2);
-  const cutMesh = new THREE.Mesh(cutGeo, sliceMat);
+  const cutMesh = new THREE.Mesh(halfGeos.cutFaceGeo, sliceMat);
   cutMesh.position.y = -0.002;
+  cutMesh.userData.skipAO = true;
   g.add(cutMesh);
 
   g.scale.setScalar(scale);
@@ -349,13 +352,15 @@ export function buildRealisticFillingLayer(
 
   const bundle = createFillingTextureBundle(opt);
   track(bundle.map);
-  track(bundle.bumpMap);
+  track(bundle.normalMap);
+  track(bundle.roughnessMap);
 
   const mainMat = track(
     new THREE.MeshPhysicalMaterial({
       map: bundle.map,
-      bumpMap: bundle.bumpMap,
-      bumpScale: 0.032,
+      normalMap: bundle.normalMap,
+      normalScale: new THREE.Vector2(0.85, 0.85),
+      roughnessMap: bundle.roughnessMap,
       roughness: bundle.roughness,
       metalness: 0.01,
       clearcoat: bundle.clearcoat,
@@ -451,6 +456,10 @@ export function buildRealisticFillingLayer(
     );
 
     // 1. Mitades de frutillas semihundidas en toda la superficie superior de la chantilly
+    const halfBerryGeos = createSculptedHalfStrawberryGeometries();
+    track(halfBerryGeos.backGeo);
+    track(halfBerryGeos.cutFaceGeo);
+
     const topCount = Math.max(12, Math.round(radius * 14));
     for (let i = 0; i < topCount; i++) {
       let bx = 0;
@@ -464,7 +473,7 @@ export function buildRealisticFillingLayer(
         bx = (rand() - 0.5) * width * 0.8;
         bz = (rand() - 0.5) * depth * 0.78;
       }
-      const berry = createHalvedStrawberry(skinMat, sliceMat, 0.85 + rand() * 0.42);
+      const berry = createHalvedStrawberry(skinMat, sliceMat, halfBerryGeos, 0.85 + rand() * 0.42);
       // Orientar algunas boca arriba mostrando el corte interior blanco-rosado, otras boca abajo mostrando la piel roja
       const showCutFace = i % 2 === 0;
       berry.position.set(bx, halfH + (showCutFace ? 0.018 : 0.008), bz);
@@ -492,7 +501,7 @@ export function buildRealisticFillingLayer(
         sx = ca / denom;
         sz = sa / denom;
       }
-      const edgeBerry = createHalvedStrawberry(skinMat, sliceMat, 0.72 + rand() * 0.25);
+      const edgeBerry = createHalvedStrawberry(skinMat, sliceMat, halfBerryGeos, 0.72 + rand() * 0.25);
       edgeBerry.position.set(sx, (rand() - 0.5) * height * 0.24, sz);
       // Orientar la cara cortada mirando suavemente hacia afuera
       edgeBerry.lookAt(sx * 2, 0, sz * 2);

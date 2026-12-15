@@ -1,7 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
-import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
+import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
+import { GTAOPass } from 'three/examples/jsm/postprocessing/GTAOPass.js';
+import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
+import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
 import { CakeSlice, Camera, Eye, Layers, RotateCw, Ruler, Sparkles } from 'lucide-react';
 import {
   calculateCakeMetrics,
@@ -9,6 +12,8 @@ import {
   SPONGE_OPTIONS,
   type CakeConfigState,
 } from '../config/cakeConfig';
+import { createBakeryStudioEnvMap } from '../three/bakeryEnvironment';
+import { preloadBakeryModels } from '../three/bakeryAssets';
 import { buildCakeRig, type CakeRig } from '../three/buildCake';
 import { preloadAllPhotoTextures } from '../three/textures';
 import { buildTableStage, type TableStageRig, type TableStyleId } from '../three/tableEnvironment';
@@ -70,7 +75,7 @@ export function CakeViewport3D({
 
   useEffect(() => {
     let active = true;
-    preloadAllPhotoTextures().then(() => {
+    Promise.all([preloadAllPhotoTextures(), preloadBakeryModels()]).then(() => {
       if (active) setTexturesVersion((v) => v + 1);
     });
     return () => {
@@ -83,8 +88,8 @@ export function CakeViewport3D({
     if (viewMode === 'cutaway' && rigRef.current) {
       const h = rigRef.current.cakeHeight;
       const r = rigRef.current.cakeRadiusOrHalfWidth;
-      const dist = Math.max(3.6, r * 3.3 + 1.2);
-      desiredCamPosRef.current = new THREE.Vector3(dist * 0.68, h + dist * 0.44, dist * 0.85);
+      const dist = Math.max(4.6, r * 4.3 + 1.5);
+      desiredCamPosRef.current = new THREE.Vector3(dist * 0.68, h + dist * 0.4, dist * 0.85);
       desiredTargetRef.current = new THREE.Vector3(0.08, h * 0.52, 0.08);
     }
   }, [viewMode]);
@@ -117,16 +122,18 @@ export function CakeViewport3D({
     if (!container) return;
 
     const scene = new THREE.Scene();
-    scene.background = new THREE.Color('#F3ECE2');
-    // Niebla suave que funde el borde lejano de la mesa con el ambiente cálido del comedor
-    scene.fog = new THREE.Fog('#F3ECE2', 8.5, 16.5);
+    scene.background = new THREE.Color('#FCF6EE');
+    // Niebla suave alejada para no lavar el primer plano y fundir el borde lejano de la mesa
+    scene.fog = new THREE.Fog('#FCF6EE', 11.5, 20.5);
     sceneRef.current = scene;
 
     const width = Math.max(container.clientWidth, 320);
     const height = Math.max(container.clientHeight, 300);
+    const pixelRatio = Math.min(window.devicePixelRatio, 2);
 
-    const camera = new THREE.PerspectiveCamera(35, width / height, 0.1, 60);
-    camera.position.set(4.45, 3.05, 5.05);
+    // Lente editorial de fotografía gastronómica (26°) con near/far ajustados para alta precisión de profundidad en GTAO
+    const camera = new THREE.PerspectiveCamera(26, width / height, 0.25, 28);
+    camera.position.set(5.95, 4.05, 6.95);
     cameraRef.current = camera;
 
     const renderer = new THREE.WebGLRenderer({
@@ -135,31 +142,27 @@ export function CakeViewport3D({
       powerPreference: 'high-performance',
       preserveDrawingBuffer: true,
     });
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.setPixelRatio(pixelRatio);
     renderer.setSize(width, height);
     renderer.shadowMap.enabled = true;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-    renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.04;
+    renderer.toneMapping = THREE.AgXToneMapping;
+    renderer.toneMappingExposure = 1.08;
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     container.appendChild(renderer.domElement);
 
-    // Entorno HDRI realista para reflejos en cristal, cubiertos, ganache, frutas y perlas
-    const pmremGenerator = new THREE.PMREMGenerator(renderer);
-    const roomEnv = new RoomEnvironment();
-    const envRT = pmremGenerator.fromScene(roomEnv, 0.04);
+    // Entorno HDRI de estudio pastelero (ventana natural difusa, relleno frío, softbox cenital y contraluz)
+    const envRT = createBakeryStudioEnvMap(renderer);
     scene.environment = envRT.texture;
-    scene.environmentIntensity = 0.56;
-    roomEnv.dispose();
-    pmremGenerator.dispose();
+    scene.environmentIntensity = 0.72;
 
-    // Iluminación natural de comedor/pastelería (ventana lateral cálida + rebote suave)
-    const hemiLight = new THREE.HemisphereLight('#FFFBF4', '#C9AE92', 0.82);
+    // Iluminación natural de pastelería calibrada con AgX + GTAO (contraste limpio sin lavar los cremas)
+    const hemiLight = new THREE.HemisphereLight('#FFFBF5', '#C2A384', 0.62);
     hemiLight.position.set(0, 8, 0);
     scene.add(hemiLight);
 
-    const windowSunLight = new THREE.DirectionalLight('#FFF3E0', 1.65);
-    windowSunLight.position.set(5.2, 7.2, 4.8);
+    const windowSunLight = new THREE.DirectionalLight('#FFF3E2', 1.75);
+    windowSunLight.position.set(5.4, 7.4, 4.8);
     windowSunLight.castShadow = true;
     windowSunLight.shadow.mapSize.set(2048, 2048);
     windowSunLight.shadow.camera.near = 1;
@@ -169,17 +172,18 @@ export function CakeViewport3D({
     windowSunLight.shadow.camera.right = d;
     windowSunLight.shadow.camera.top = d;
     windowSunLight.shadow.camera.bottom = -d;
-    windowSunLight.shadow.bias = -0.00035;
-    windowSunLight.shadow.radius = 3.5;
+    windowSunLight.shadow.bias = -0.0002;
+    windowSunLight.shadow.normalBias = 0.014;
+    windowSunLight.shadow.radius = 3.2;
     scene.add(windowSunLight);
 
-    // Luz de relleno fría muy sutil (cielo por ventana opuesta)
-    const skyFillLight = new THREE.DirectionalLight('#E8F1FF', 0.45);
+    // Luz de relleno fría sutil (cielo por ventana opuesta)
+    const skyFillLight = new THREE.DirectionalLight('#DCEBFF', 0.38);
     skyFillLight.position.set(-5.5, 4.0, -3.0);
     scene.add(skyFillLight);
 
-    // Contraluz suave para separar los bordes de las rosetas y las mariposas
-    const rimLight = new THREE.DirectionalLight('#FFE5C8', 0.62);
+    // Contraluz cálido para separar los bordes de las rosetas, frutas y mariposas
+    const rimLight = new THREE.DirectionalLight('#FFE4C4', 0.68);
     rimLight.position.set(-1.5, 4.2, -5.8);
     scene.add(rimLight);
 
@@ -192,14 +196,69 @@ export function CakeViewport3D({
     controls.enableDamping = true;
     controls.dampingFactor = 0.06;
     controls.enablePan = false;
-    controls.minDistance = 2.1;
-    controls.maxDistance = 9.5;
+    controls.minDistance = 2.6;
+    controls.maxDistance = 12.5;
     controls.minPolarAngle = 0.14;
     controls.maxPolarAngle = Math.PI / 2 - 0.06;
-    controls.target.set(0, 0.56, 0);
+    controls.target.set(0.05, 0.48, 0);
     controls.autoRotate = autoRotateRef.current;
     controls.autoRotateSpeed = 0.65;
     controlsRef.current = controls;
+
+    // Post-procesado: MSAA + GTAO (oclusión de contacto real en rosetas, frutas y base) + OutputPass (AgX + sRGB)
+    const composerTarget = new THREE.WebGLRenderTarget(width, height, {
+      type: THREE.HalfFloatType,
+      samples: 4,
+    });
+    const composer = new EffectComposer(renderer, composerTarget);
+    composer.setPixelRatio(pixelRatio);
+    composer.setSize(width, height);
+
+    const renderPass = new RenderPass(scene, camera);
+    composer.addPass(renderPass);
+
+    const gtaoPass = new GTAOPass(scene, camera, width, height);
+    gtaoPass.output = GTAOPass.OUTPUT.Default;
+    gtaoPass.blendIntensity = 0.56;
+    gtaoPass.updateGtaoMaterial({
+      radius: 0.22,
+      distanceExponent: 1.35,
+      thickness: 0.85,
+      distanceFallOff: 1.0,
+      scale: 1.0,
+      samples: 16,
+    });
+    gtaoPass.updatePdMaterial({
+      lumaPhi: 10,
+      depthPhi: 2,
+      normalPhi: 3,
+      radius: 6,
+      rings: 2,
+      samples: 16,
+    });
+
+    // Ocultar planos transparentes/alphaTest y vidrio en el G-buffer de GTAO para evitar artefactos cuadrados
+    const originalGtaoRender = gtaoPass.render.bind(gtaoPass);
+    gtaoPass.render = (ren, writeBuf, readBuf, deltaTime, maskActive) => {
+      const hiddenForAO: THREE.Object3D[] = [];
+      scene.traverse((obj) => {
+        if (obj.visible && obj.userData.skipAO) {
+          obj.visible = false;
+          hiddenForAO.push(obj);
+        }
+      });
+      try {
+        originalGtaoRender(ren, writeBuf, readBuf, deltaTime, maskActive);
+      } finally {
+        for (const obj of hiddenForAO) {
+          obj.visible = true;
+        }
+      }
+    };
+    composer.addPass(gtaoPass);
+
+    const outputPass = new OutputPass();
+    composer.addPass(outputPass);
 
     const onControlStart = () => {
       desiredCamPosRef.current = null;
@@ -211,9 +270,13 @@ export function CakeViewport3D({
       for (const entry of entries) {
         const w = Math.max(entry.contentRect.width, 200);
         const h = Math.max(entry.contentRect.height, 200);
+        const pr = Math.min(window.devicePixelRatio, 2);
         camera.aspect = w / h;
         camera.updateProjectionMatrix();
+        renderer.setPixelRatio(pr);
         renderer.setSize(w, h);
+        composer.setPixelRatio(pr);
+        composer.setSize(w, h);
       }
     });
     resizeObserver.observe(container);
@@ -299,7 +362,7 @@ export function CakeViewport3D({
       }
 
       controls.update();
-      renderer.render(scene, camera);
+      composer.render();
     };
 
     animate();
@@ -309,6 +372,9 @@ export function CakeViewport3D({
       resizeObserver.disconnect();
       controls.removeEventListener('start', onControlStart);
       controls.dispose();
+      gtaoPass.dispose();
+      outputPass.dispose();
+      composer.dispose();
       envRT.dispose();
       tableStage.dispose();
       tableStageRef.current = null;
@@ -354,6 +420,7 @@ export function CakeViewport3D({
     config.customAccentColor,
     config.hasChocolateDrip,
     config.customImage,
+    config.dedication,
     customImageEl,
     texturesVersion,
     showScaleProps,
@@ -364,18 +431,18 @@ export function CakeViewport3D({
     const rig = rigRef.current;
     const h = rig?.cakeHeight ?? 1.1;
     const r = rig?.cakeRadiusOrHalfWidth ?? 1.1;
-    const extraForProps = showScaleProps ? 0.65 : 0;
-    const dist = Math.max(3.5, r * 3.3 + 1.2 + extraForProps);
+    const extraForProps = showScaleProps ? 0.85 : 0;
+    const dist = Math.max(4.5, r * 4.2 + 1.55 + extraForProps);
     const isExp = viewMode === 'exploded';
 
     if (preset === 'classic') {
-      desiredCamPosRef.current = new THREE.Vector3(dist * 0.72, h + dist * 0.42, dist * 0.78);
+      desiredCamPosRef.current = new THREE.Vector3(dist * 0.72, h + dist * 0.4, dist * 0.78);
       desiredTargetRef.current = new THREE.Vector3(0, h * 0.52, 0);
     } else if (preset === 'top') {
-      desiredCamPosRef.current = new THREE.Vector3(0.01, h + dist * 1.05, 0.55);
+      desiredCamPosRef.current = new THREE.Vector3(0.01, h + dist * 1.05, 0.72);
       desiredTargetRef.current = new THREE.Vector3(0, h * 0.65, 0);
     } else {
-      desiredCamPosRef.current = new THREE.Vector3(0, h * 0.72 + (isExp ? 0.5 : 0.08), dist * 1.02);
+      desiredCamPosRef.current = new THREE.Vector3(0, h * 0.7 + (isExp ? 0.65 : 0.1), dist * 1.02);
       desiredTargetRef.current = new THREE.Vector3(0, h * 0.52 + (isExp ? 0.35 : 0), 0);
     }
   };
